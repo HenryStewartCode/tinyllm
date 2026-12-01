@@ -35,21 +35,30 @@ use std::path::Path;
 const ROW_THREADS: usize = 256;
 
 pub const KERNELS_PTX: &str = include_str!("kernels.ptx");
-/// The 16-bit linear layer for steps with many rows, from cute-rs (its `tinyllm_linear` example,
-/// `cargo run --release --example tinyllm_linear -- linear.ptx`).
+// The PTX files below other than `kernels.ptx` are written with cute-rs by the programs of
+// `kernelgen/` (its own package, not part of tinyllm's build), from `kernelgen/` with
+// `CUTE_MLIR_OPT` set to an `mlir-opt`:
+//   cargo run --release --bin tinyllm_linear -- ../src/cuda/linear.ptx \
+//       ../src/cuda/linear_64.ptx ../src/cuda/linear_64x32.ptx
+//   cargo run --release --bin tinyllm_linear_q4 -- ../src/cuda/linear_q4.ptx
+//   cargo run --release --bin tinyllm_attention -- ../src/cuda/attention.ptx
+//   cargo run --release --bin tinyllm_mla -- ../src/cuda/mla.ptx
+
+/// The 16-bit linear layer for steps with many rows, written with cute-rs (`kernelgen`'s
+/// `tinyllm_linear`, its first path).
 pub const LINEAR_PTX: &str = include_str!("linear.ptx");
-/// cute-rs's `tinyllm_linear_q4`: `tinyllm_linear` with 4-bit weights in `matmul_q4`'s format.
+/// `kernelgen`'s `tinyllm_linear_q4`: `tinyllm_linear` with 4-bit weights in `matmul_q4`'s format.
 /// `tinyllm_linear` with blocks of 64 x 64 and 64 x 32 outputs, for steps with fewer rows and
-/// narrower matrices (same example, its second and third paths). Every variant adds up in the
+/// narrower matrices (same program, its second and third paths). Every variant adds up in the
 /// same order.
 pub const LINEAR_64_PTX: &str = include_str!("linear_64.ptx");
 pub const LINEAR_64X32_PTX: &str = include_str!("linear_64x32.ptx");
 pub const LINEAR_Q4_PTX: &str = include_str!("linear_q4.ptx");
-/// cute-flashinfer's attention for tinyllm, one module per head size and GQA group (its
-/// `tinyllm_attention` example), each after a line `// tinyllm module NAME`.
+/// cute-flashinfer's attention for tinyllm, one module per head size and GQA group
+/// (`kernelgen`'s `tinyllm_attention`), each after a line `// tinyllm module NAME`.
 pub const ATTENTION_PTX: &str = include_str!("attention.ptx");
-/// cute-flashinfer's MLA kernel for tinyllm, one module per head count (its `tinyllm_mla`
-/// example), each after a line `// tinyllm module NAME`.
+/// cute-flashinfer's MLA kernel for tinyllm, one module per head count and KV pipeline
+/// (`kernelgen`'s `tinyllm_mla`), each after a line `// tinyllm module NAME`.
 pub const MLA_PTX: &str = include_str!("mla.ptx");
 /// Tokens per chunk the MLA kernel splits a sequence's latents into, from position 0.
 const MLA_CHUNK: usize = 256;

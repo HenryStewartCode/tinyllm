@@ -1,0 +1,22 @@
+# tinyllm's kernels written with cute-rs, and the programs that write them as the PTX files
+# in ../src/cuda. Not part of the tinyllm build: run it on its own when a kernel changes.
+[package]
+name = "tinyllm-kernelgen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A package of its own, not a member of tinyllm's.
+[workspace]
+
+[lib]
+name = "kernelgen"
+path = "src/lib.rs"
+
+[dependencies]
+cute-rs = { path = "../../260925_recreating_rustDSL_claude" }
+cute-flashinfer = { path = "../../260925_recreating_rustDSL_claude/flashinfer" }
+
+[lints.clippy]
+# Kernel entry points and checks take one argument per tensor and size.
+too_many_arguments = "allow"

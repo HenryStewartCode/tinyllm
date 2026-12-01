@@ -249,7 +249,7 @@ pub fn attention_launches(
     launches
 }
 
-/// One launch of cute-flashinfer's MLA kernel for tinyllm (`mla::tinyllm_kernel`): rows
+/// One launch of cute-flashinfer's MLA kernel for tinyllm (`kernelgen`'s `mla::kernel`): rows
 /// `first_row..first_row + rows` of a step as FlashInfer requests, each split into tiles of
 /// `tile_q` packed query rows (a row's heads side by side) and chunks of a fixed number of tokens
 /// counted from position 0. Every work item writes partial states; row `r`'s head `h` (index

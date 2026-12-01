@@ -725,8 +725,8 @@ SGLang 0.5.23 on the same GPU): time to the first token, then the speed of the 6
 | 12,300 tokens | 1.4 s | 1.3 s | 71 tok/s | 77 tok/s |
 | 23,100 tokens | 3.6 s | 2.5 s | 50 tok/s | 53 tok/s |
 
-Attention now goes through cute-rs's port of FlashInfer's prefill kernel (cute-flashinfer's
-`tinyllm` module, checked in here as `src/cuda/attention.ptx`), reading tinyllm's KV cache in
+Attention now goes through cute-rs's port of FlashInfer's prefill kernel (built for tinyllm by
+`kernelgen/src/attention.rs`, checked in here as `src/cuda/attention.ptx`), reading tinyllm's KV cache in
 place, for every row of a step: prompts, rows checking speculative guesses and generation alike.
 What FlashInfer chooses per batch is fixed instead, so a row's result doesn't depend on what else
 is in its step: one tile shape (64 packed query rows), and keys always split into chunks of 2,048
@@ -768,8 +768,8 @@ Since then, 16-bit matrix products go through one of three kernels, which all ad
 dimension in the same ranges (an eighth of it each, in whole 32-column steps), each range from
 zero and the ranges in order, so they give the same bits and a step can use whichever suits it:
 a warp per range for up to 16 rows; blocks of 16 warps sharing their tiles through the cache for
-more; and, for steps with enough rows to fill the GPU, cute-rs's `tinyllm_linear` (its
-`examples/tinyllm_linear.rs`, checked in here as `src/cuda/linear.ptx`), which stages 128x64 tiles in shared memory with
+more; and, for steps with enough rows to fill the GPU, `tinyllm_linear`, written with cute-rs
+(`kernelgen/src/bin/tinyllm_linear.rs`, checked in here as `src/cuda/linear.ptx`), which stages 128x64 tiles in shared memory with
 `cp.async`, reads them with `ldmatrix` and keeps three steps in flight. A test checks the three
 against each other bit for bit. On the RTX 2000 Ada that took a 23,100-token prompt on Qwen3-0.6B
 from 6.2 s to 4.9 s, and a 3,100-token one from 0.46 s to 0.29 s, and brought decoding with many
@@ -777,7 +777,7 @@ requests back from what the split had cost it there (256 requests on Qwen2.5-0.5
 7,800 tok/s). The B200 tables above were measured before it.
 
 4-bit AWQ and GPTQ weights have the same pair: `matmul_q4` for small steps, and for steps of 128
-rows or more cute-rs's `tinyllm_linear_q4` (`src/cuda/linear_q4.ptx`), the same GEMM with each
+rows or more `tinyllm_linear_q4` (`kernelgen/`, `src/cuda/linear_q4.ptx`), the same GEMM with each
 16-column block of a K tile unpacked from the 4-bit words into shared memory as `v - z`. Both add
 up each group of 128 columns from zero and fold it in as `fma(sum, scale, total)`, so they give
 the same bits, which the same test checks. On Qwen2.5-0.5B-AWQ it raised 128 and 256 requests
@@ -803,7 +803,7 @@ earlier H100, 21,200 on this one before):
   11,700 -> 19,600 tok/s. All matmul kernels add up in the same order, so results don't change.
 - **A step's attention plan sized to what it uses**: it held room for the longest possible
   sequence, 2.4 MB uploaded every step with the H100's 5.8 million cache slots (0.83 ms a step).
-- **Recorded steps up to 256 rows** (they were up to 64), and 64-row blocks of cute-rs's
+- **Recorded steps up to 256 rows** (they were up to 64), and 64-row blocks of
   `tinyllm_linear` (64 x 64 and 64 x 32) for matrices that 128-row blocks leave too few of.
 
 DeepSeek-V2-Lite's latent attention now runs on cute-flashinfer's MLA kernel, which spreads a
@@ -820,7 +820,7 @@ reads weights at about half the memory bandwidth: at 256 requests it takes 14.7 
 step. Splitting its inner dimension as for dense matrices was slower (150 tok/s at one request,
 half the speed at 256). Keeping 8 weight tiles in flight per warp instead of 4 took one request
 to 191 tok/s.
-cute-rs's grouped GEMM for experts (`tinyllm_moe_linear`) was tried for MoE prompts on the earlier
+A grouped GEMM for experts written with cute-rs (`kernelgen`'s `tinyllm_moe_linear`) was tried for MoE prompts on the earlier
 H100 and changed nothing (0.86 s against 0.87 s on Qwen3-30B-A3B), so it isn't used.
 
 These requests set only a temperature. SmolLM2 has no sampling defaults of its own, so its tokens
