@@ -249,6 +249,12 @@ struct Args {
     #[arg(long, alias = "tensor-parallel-size", default_value_t = 1)]
     tp_size: usize,
 
+    /// Split a mixture-of-experts model's experts across this many NVIDIA GPUs (expert
+    /// parallelism): each holds its share of every layer's experts, and everything else. The
+    /// results are the same as one GPU's
+    #[arg(long, alias = "expert-parallel-size", default_value_t = 1)]
+    ep_size: usize,
+
     /// Run as a router in front of tinyllm servers (no model): the URL of each, e.g.
     /// http://10.0.0.2:8000. Repeat for more. Requests go to the server most likely to have
     /// their prompt cached, unless that would leave the servers unevenly loaded
@@ -345,9 +351,15 @@ fn main() -> Result<()> {
             host_threads: threads,
             weights_from: None,
         };
-        if args.tp_size > 1 {
-            let loaded = cuda::TensorParallel::load(args.model(), &options, args.tp_size)
-                .context("couldn't split the model across GPUs")?;
+        if args.tp_size > 1 && args.ep_size > 1 {
+            bail!("--tp-size and --ep-size can't be used together so far");
+        }
+        if args.tp_size > 1 || args.ep_size > 1 {
+            let loaded = match args.ep_size > 1 {
+                true => cuda::TensorParallel::load_experts(args.model(), &options, args.ep_size),
+                false => cuda::TensorParallel::load(args.model(), &options, args.tp_size),
+            }
+            .context("couldn't split the model across GPUs")?;
             (
                 loaded.config,
                 loaded.num_params,

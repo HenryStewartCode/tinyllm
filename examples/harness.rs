@@ -74,8 +74,14 @@ fn open_with(
             host_threads: threads,
             weights_from: fallback.map(Path::to_path_buf),
         };
-        let LoadedModel { backend, .. } = CudaBackend::load(dir, &options).unwrap();
-        Box::new(backend)
+        // EP_SIZE=n splits a mixture-of-experts model's experts across n GPUs.
+        match env_usize("EP_SIZE", 1) {
+            1 => Box::new(CudaBackend::load(dir, &options).unwrap().backend),
+            size => {
+                let loaded = cuda::TensorParallel::load_experts(dir, &options, size).unwrap();
+                Box::new(loaded.backend)
+            }
+        }
     } else if device == "metal" {
         let options = metal::Options {
             cache_bytes: bytes,

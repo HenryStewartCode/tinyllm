@@ -29,6 +29,7 @@ use crate::safetensors::{FP8_BLOCK, SafeTensors, bf16_to_f32, f32_to_bf16};
 use anyhow::{Context, Result, bail, ensure};
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 /// Threads in each block of the kernels that give a whole block to a row's elementwise work.
@@ -60,6 +61,12 @@ pub const ATTENTION_PTX: &str = include_str!("attention.ptx");
 /// cute-flashinfer's MLA kernel for tinyllm, one module per head count and KV pipeline
 /// (`kernelgen`'s `tinyllm_mla`), each after a line `// tinyllm module NAME`.
 pub const MLA_PTX: &str = include_str!("mla.ptx");
+/// The kernels that add up a mixture of experts split across GPUs (`kernelgen`'s `tinyllm_ep`,
+/// `cargo run --release --bin tinyllm_ep -- ../src/cuda/ep.ptx`), each after a line
+/// `// tinyllm module NAME`.
+pub const EP_PTX: &str = include_str!("ep.ptx");
+/// Threads per block of `tinyllm_ep`'s combine and push kernels (its `THREADS`).
+const EP_THREADS: usize = 256;
 /// Tokens per chunk the MLA kernel splits a sequence's latents into, from position 0.
 const MLA_CHUNK: usize = 256;
 
@@ -324,6 +331,9 @@ struct Experts {
     correction: Pointer,
     /// An expert every token goes through as well, if there is one.
     shared: Option<SharedExpert>,
+    /// The experts whose weights are here: all of them, or this GPU's run of them when they're
+    /// split across GPUs (expert parallelism). The weights above are these experts' only.
+    held: Range<usize>,
 }
 
 /// An expert every token goes through, alongside the ones it's routed to: an MLP like a dense
@@ -693,6 +703,8 @@ pub struct CudaBackend {
     override_rows: Growing,
     /// This GPU's place among several sharing the model, if it does.
     tp: Option<TpLink>,
+    /// This GPU's place among several sharing the model's experts, if it does.
+    ep: Option<EpLink>,
     /// Room on the GPU for `copy_pages`'s list of pages, and how many words it holds.
     copy_pairs: (Pointer, usize),
 }
@@ -717,6 +729,39 @@ pub(super) struct TpLink {
     pub(super) flags: Pointer,
     /// For each point, every GPU's flags for that point, on this GPU.
     pub(super) peer_flags: Vec<Pointer>,
+}
+
+/// What one GPU of several sharing a model's experts (expert parallelism) needs to add up a
+/// mixture of experts with the others. Each GPU holds a run of the experts, GPU 0 the first,
+/// and everything else, so all of them route a row alike. A row's sum over its experts, in
+/// order of expert, passes down the line of GPUs: each adds its own experts' results to the
+/// partial sum the GPU before wrote into its memory (`prev`), and writes the result into the
+/// next one's; the last GPU writes the total into every other GPU's `total`, and each adds it
+/// to its `x`. Those are one GPU's additions in one GPU's order, so the result is the same bit
+/// for bit. As with [`TpLink`], the GPUs tell each other through counts in each other's memory.
+pub(super) struct EpLink {
+    pub(super) rank: usize,
+    pub(super) size: usize,
+    /// `tinyllm_ep`'s kernels: the combine for this GPU's place in the line, and the rest.
+    pub(super) combine: Kernel,
+    pub(super) push: Kernel,
+    pub(super) signal: Kernel,
+    pub(super) add: Kernel,
+    /// This GPU's sum for each row, `[rows, dim]`.
+    pub(super) partial: Pointer,
+    /// The GPU before's sums, written by it (not GPU 0).
+    pub(super) prev: Pointer,
+    /// The last GPU's sums, written by it (not on the last GPU).
+    pub(super) total: Pointer,
+    /// Where this GPU's sums go on other GPUs (`n_targets` 64-bit addresses): the next GPU's
+    /// `prev`, or from the last GPU every other's `total`; and those GPUs' `flags`.
+    pub(super) targets: Pointer,
+    pub(super) target_flags: Pointer,
+    pub(super) n_targets: usize,
+    /// How many mixtures this GPU has added up (u32).
+    pub(super) seq: Pointer,
+    /// How many each GPU has told this one it has added up (u32, `[size]`).
+    pub(super) flags: Pointer,
 }
 
 /// The matrices LoRA corrections go to, as stacked here, and the modules each stacks.
@@ -747,19 +792,23 @@ impl CudaBackend {
 
     /// Load `config.json` and the weights onto the GPU.
     pub fn load(dir: &Path, options: &Options) -> Result<LoadedModel<Self>> {
-        Self::load_shard(dir, options, (0, 1))
+        Self::load_shard(dir, options, 0, (0, 1), (0, 1))
     }
 
-    /// Load GPU `rank`'s share of a model split across `size` GPUs (tensor parallelism): its
-    /// share of the attention heads and of the MLP. Everything else is on every GPU.
+    /// Load GPU `device`'s share of a model split across GPUs. With `shard` `(rank, size)` and
+    /// `size` over 1 (tensor parallelism), its share of the attention heads and of the MLP;
+    /// with `expert_shard` likewise (expert parallelism), its run of each mixture's experts.
+    /// Everything else is on every GPU.
     fn load_shard(
         dir: &Path,
         options: &Options,
+        device: usize,
         shard: (usize, usize),
+        expert_shard: (usize, usize),
     ) -> Result<LoadedModel<Self>> {
         let config = Config::load(dir)?;
         let st = SafeTensors::open_with(dir, options.weights_from.as_deref())?;
-        let gpu = Gpu::open_device(shard.0)?;
+        let gpu = Gpu::open_device(device)?;
         gpu.attach()?;
         let gpu_name = gpu.name();
 
@@ -772,6 +821,24 @@ impl CudaBackend {
         let vocab_size = config.vocab_size;
         let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
         let architecture = config.architecture()?;
+        // The experts this GPU holds: a run of them, GPU 0 the first, when they're split.
+        let held = match (&architecture.experts, expert_shard) {
+            (Some(spec), (rank, parts)) => {
+                ensure!(
+                    parts == 1 || (size == 1 && parts <= spec.count),
+                    "{} experts can't be split across {parts} GPUs here",
+                    spec.count
+                );
+                rank * spec.count / parts..(rank + 1) * spec.count / parts
+            }
+            (None, (_, parts)) => {
+                ensure!(
+                    parts == 1,
+                    "splitting experts across GPUs needs a model with experts"
+                );
+                0..0
+            }
+        };
         if size > 1 {
             ensure!(
                 config.num_attention_heads.is_multiple_of(size)
@@ -1028,6 +1095,7 @@ impl CudaBackend {
                     batch_rows,
                     architecture.residual_scale,
                     options.quantization,
+                    held.clone(),
                 )?),
                 _ => {
                     let gate_up_names = match architecture.combined_projections {
@@ -1210,7 +1278,7 @@ impl CudaBackend {
         let moe = match &architecture.experts {
             Some(spec) => {
                 let pairs = rows * spec.top_k;
-                let slots = moe_slots(rows, spec);
+                let slots = moe_slots(rows, spec.top_k, held.len());
                 Some(MoeBuffers {
                     scores: gpu.alloc(rows * spec.count)?,
                     topk_ids: gpu.alloc(pairs)?,
@@ -1457,6 +1525,7 @@ impl CudaBackend {
                 override_values: Growing::default(),
                 override_rows: Growing::default(),
                 tp: None,
+                ep: None,
                 copy_pairs: (Pointer::NULL, 0),
             },
         })
@@ -2128,6 +2197,7 @@ impl CudaBackend {
             .experts
             .expect("a sparse layer has experts");
         let (count, top_k, hidden, dim) = (spec.count, spec.top_k, spec.hidden, self.dim);
+        let held = &experts.held;
         self.matmul(&experts.router, self.xb, batch, moe.scores, false)?;
         match spec.routing {
             Routing::Softmax { .. } => self.gpu.launch(
@@ -2174,15 +2244,16 @@ impl CudaBackend {
                 Arg::Ptr(moe.topk_ids),
                 Arg::Int(batch),
                 Arg::Int(top_k),
-                Arg::Int(count),
+                Arg::Int(held.len()),
                 Arg::Ptr(moe.sorted_rows),
                 Arg::Ptr(moe.slot_of),
                 Arg::Ptr(moe.group_expert),
                 Arg::Ptr(moe.num_groups),
+                Arg::Int(held.start),
             ],
         )?;
         // Launched for as many slots as there could be; the kernels stop at the real number.
-        let slots = moe_slots(batch, &spec);
+        let slots = moe_slots(batch, top_k, held.len());
         self.gpu.launch_blocks(
             self.kernels.moe_gather,
             [slots, 1],
@@ -2219,6 +2290,20 @@ impl CudaBackend {
             (None, Activation::Gelu) => self.gpu.launch(self.kernels.moe_geglu, grid, &common)?,
         }
         self.moe_matmul(experts.down, dim, hidden, slots, moe.gated, moe.down)?;
+        match &self.ep {
+            Some(ep) => self.combine_across(ep, batch, top_k)?,
+            None => self.combine_here(experts, batch, top_k)?,
+        }
+        self.shared_expert(experts, batch)
+    }
+
+    /// Queue adding each row's experts' results up, in order of expert, and that to `x`.
+    fn combine_here(&self, experts: &Experts, batch: usize, top_k: usize) -> Result<()> {
+        let moe = self
+            .moe
+            .as_ref()
+            .expect("allocated for a mixture of experts");
+        let dim = self.dim;
         self.gpu.launch_blocks(
             self.kernels.moe_combine,
             [batch, dim.div_ceil(ROW_THREADS)],
@@ -2233,7 +2318,88 @@ impl CudaBackend {
                 Arg::Ptr(moe.topk_ids),
                 Arg::Ptr(experts.down_bias),
             ],
+        )
+    }
+
+    /// As [`combine_here`](Self::combine_here) with the experts split across GPUs: add this
+    /// GPU's experts' results to the GPU before's sums, pass the sums on, and add the last
+    /// GPU's total to `x` (see [`EpLink`]).
+    fn combine_across(&self, ep: &EpLink, batch: usize, top_k: usize) -> Result<()> {
+        let moe = self
+            .moe
+            .as_ref()
+            .expect("allocated for a mixture of experts");
+        let dim = self.dim;
+        let grid_y = dim.div_ceil(EP_THREADS);
+        self.gpu.launch_blocks(
+            ep.combine,
+            [batch, grid_y],
+            EP_THREADS,
+            &[
+                Arg::Ptr(moe.down),
+                Arg::Ptr(moe.slot_of),
+                Arg::Ptr(moe.topk_weights),
+                Arg::Ptr(ep.prev),
+                Arg::Ptr(ep.partial),
+                Arg::Ptr(self.x),
+                Arg::Ptr(ep.seq),
+                Arg::Ptr(ep.flags.offset(ep.rank.saturating_sub(1))),
+                Arg::Int(dim),
+                Arg::Int(top_k),
+                Arg::Int(grid_y),
+            ],
         )?;
+        let count = batch * dim;
+        self.gpu.launch_blocks(
+            ep.push,
+            [count.div_ceil(EP_THREADS), 1],
+            EP_THREADS,
+            &[
+                Arg::Ptr(ep.partial),
+                Arg::Ptr(ep.targets),
+                Arg::Int(ep.n_targets),
+                Arg::Int(count),
+            ],
+        )?;
+        self.gpu.launch_blocks(
+            ep.signal,
+            [1, 1],
+            32,
+            &[
+                Arg::Ptr(ep.seq),
+                Arg::Ptr(ep.target_flags),
+                Arg::Int(ep.n_targets),
+                Arg::Int(ep.rank),
+            ],
+        )?;
+        if ep.rank + 1 == ep.size {
+            return Ok(());
+        }
+        self.gpu.launch_blocks(
+            ep.add,
+            [batch, 1],
+            32,
+            &[
+                Arg::Ptr(self.x),
+                Arg::Ptr(ep.total),
+                Arg::Ptr(ep.seq),
+                Arg::Ptr(ep.flags.offset(ep.size - 1)),
+                Arg::Int(dim),
+            ],
+        )
+    }
+
+    /// Queue the expert every row goes through, if the mixture has one, adding its result to `x`.
+    fn shared_expert(&self, experts: &Experts, batch: usize) -> Result<()> {
+        let moe = self
+            .moe
+            .as_ref()
+            .expect("allocated for a mixture of experts");
+        let spec = self
+            .architecture
+            .experts
+            .expect("a sparse layer has experts");
+        let dim = self.dim;
         let Some(shared) = &experts.shared else {
             return Ok(());
         };
@@ -4077,10 +4243,10 @@ fn pack_int4(values: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     packed
 }
 
-/// The most slots a mixture of experts can need for `rows` rows: every (row, expert) pair, and
-/// each expert's run padded to a whole 16-row group.
-fn moe_slots(rows: usize, spec: &ConfigExperts) -> usize {
-    (rows * spec.top_k + spec.count * (TILE - 1)).next_multiple_of(TILE)
+/// The most slots a mixture of experts can need for `rows` rows on a GPU holding `experts` of
+/// its experts: every (row, expert) pair, and each expert's run padded to a whole 16-row group.
+fn moe_slots(rows: usize, top_k: usize, experts: usize) -> usize {
+    (rows * top_k + experts * (TILE - 1)).next_multiple_of(TILE)
 }
 
 /// Upload a layer's mixture of experts: the router, and every expert's weights in the 16-bit tile
@@ -4096,6 +4262,7 @@ fn upload_experts(
     batch_rows: usize,
     residual: f32,
     quantization: Option<Quantization>,
+    held: Range<usize>,
 ) -> Result<Experts> {
     let h = spec.hidden;
     ensure!(
@@ -4109,6 +4276,10 @@ fn upload_experts(
         ExpertNaming::Mixtral => format!("{p}.block_sparse_moe.gate"),
         ExpertNaming::Granite => format!("{p}.block_sparse_moe.router.layer"),
         ExpertNaming::GptOss => {
+            ensure!(
+                held == (0..spec.count),
+                "these experts can't be split across GPUs so far"
+            );
             return upload_gpt_oss_experts(gpu, st, num_params, p, spec, dim, batch_rows);
         }
     };
@@ -4132,8 +4303,8 @@ fn upload_experts(
                 .collect(),
         }
     };
-    let mut gate_up: Vec<u16> = Vec::with_capacity(spec.count * 2 * h * dim);
-    let mut down: Vec<u16> = Vec::with_capacity(spec.count * dim * h);
+    let mut gate_up: Vec<u16> = Vec::with_capacity(held.len() * 2 * h * dim);
+    let mut down: Vec<u16> = Vec::with_capacity(held.len() * dim * h);
     // Every expert's gate and up projections stacked in one tensor, and every down: Granite's
     // way, and how transformers 5 saves the others.
     let stacked = match spec.naming {
@@ -4152,7 +4323,7 @@ fn upload_experts(
         Some((input_name, output_name)) => {
             let input = st.load_bf16(&input_name, &[spec.count, 2 * h, dim])?;
             let output = st.load_bf16(&output_name, &[spec.count, dim, h])?;
-            for e in 0..spec.count {
+            for e in held.clone() {
                 gate_up.extend(to_tiles(
                     &input[e * 2 * h * dim..][..2 * h * dim],
                     2 * h,
@@ -4172,7 +4343,7 @@ fn upload_experts(
                     ["gate_proj", "up_proj", "down_proj"],
                 ),
             };
-            for e in 0..spec.count {
+            for e in held.clone() {
                 let mut stacked =
                     st.load_bf16(&format!("{prefix}.{e}.{gate}.weight"), &[h, dim])?;
                 stacked.extend(st.load_bf16(&format!("{prefix}.{e}.{up}.weight"), &[h, dim])?);
@@ -4183,7 +4354,7 @@ fn upload_experts(
             }
         }
     }
-    *num_params += spec.count * 3 * h * dim;
+    *num_params += held.len() * 3 * h * dim;
     let upload = |values: &[u16]| -> Result<Pointer> {
         let device = gpu.alloc(values.len().div_ceil(2))?;
         gpu.write_now(device, values)?;
@@ -4262,6 +4433,7 @@ fn upload_experts(
         down_bias: Pointer::NULL,
         correction,
         shared,
+        held,
     })
 }
 
@@ -4439,6 +4611,7 @@ fn upload_gpt_oss_experts(
         down_bias: upload_f32(&down_bias)?,
         correction: Pointer::NULL,
         shared: None,
+        held: 0..spec.count,
     })
 }
 
@@ -4694,6 +4867,64 @@ mod tests {
                 (state % 2001) as f32 / 1000.0 - 1.0
             })
             .collect()
+    }
+
+    /// Each of two GPUs writes into the other's memory from a kernel, as splitting a model
+    /// across GPUs needs. Skips itself on machines with fewer than two GPUs. Some machines say
+    /// their GPUs can reach each other's memory and then drop the writes (a pair of A40s on
+    /// RunPod did, with driver 595.112.07): this fails on those, with `[floats lost by GPU 0's
+    /// writes, by GPU 1's]`.
+    #[test]
+    fn gpus_write_each_others_memory() {
+        if Gpu::count().unwrap_or(0) < 2 {
+            return;
+        }
+        let gpus = [Gpu::open_device(0).unwrap(), Gpu::open_device(1).unwrap()];
+        let count = 1 << 20;
+        // What each GPU is written to at, its copy of what to write, and the address table.
+        let name = "tinyllm_ep_push";
+        let mut parts = Vec::new();
+        for gpu in &gpus {
+            gpu.attach().unwrap();
+            let module = gpu.load_kernels(ptx_module(EP_PTX, name).unwrap()).unwrap();
+            let push = gpu.kernel(&module, name).unwrap();
+            let [target, source] = [(); 2].map(|_| gpu.alloc(count).unwrap());
+            parts.push((push, target, source, gpu.alloc(2).unwrap()));
+        }
+        gpus[0].enable_peer_access(&gpus[1]).unwrap();
+        gpus[1].enable_peer_access(&gpus[0]).unwrap();
+        let mut lost = [0usize; 2];
+        for round in 0..8 {
+            let (from, to) = (round % 2, 1 - round % 2);
+            let (writer, owner) = (&gpus[from], &gpus[to]);
+            let (push, _, source, table) = parts[from];
+            let target = parts[to].1;
+            owner.attach().unwrap();
+            owner.write_now(target, &vec![0.0f32; count]).unwrap();
+            writer.attach().unwrap();
+            let values = pseudo_random(count, 5 + round as u32);
+            writer.write_now(source, &values).unwrap();
+            writer.write_now(table, &[target.0]).unwrap();
+            let args = [
+                Arg::Ptr(source),
+                Arg::Ptr(table),
+                Arg::Int(1),
+                Arg::Int(count),
+            ];
+            (writer.launch_blocks(push, [count.div_ceil(EP_THREADS), 1], EP_THREADS, &args))
+                .unwrap();
+            (writer.wait()).unwrap_or_else(|e| panic!("GPU {from} writing GPU {to}'s memory: {e}"));
+            owner.attach().unwrap();
+            let mut got = vec![0.0f32; count];
+            owner.read(target, &mut got).unwrap();
+            (owner.wait()).unwrap_or_else(|e| panic!("GPU {to} after GPU {from} wrote to it: {e}"));
+            lost[from] += got.iter().zip(&values).filter(|(a, b)| a != b).count();
+        }
+        assert_eq!(
+            lost,
+            [0, 0],
+            "floats that didn't reach the other GPU's memory"
+        );
     }
 
     /// Multiply on the GPU and compare with doing the sum by hand, with shapes that land on and

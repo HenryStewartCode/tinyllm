@@ -692,10 +692,14 @@ extern "C" __global__ void moe_route(const float *scores, int experts, int top_k
 // in earlier rounds and earlier warps, and its rank among its warp's lanes with that expert, so the
 // layout is the same every time. `slot_of[pair]` is where a pair went; `sorted_rows[slot]` is its
 // row (or -1 for padding); `group_expert[group]` is each group's expert.
+//
+// A GPU holding only some of the experts (expert parallelism) lays out just the pairs for its
+// `experts` experts from `first` on, numbering them from 0, and marks the others' with a
+// `slot_of` of -1.
 #define MOE_SORT_WARPS 16
 extern "C" __global__ void moe_sort(const int *topk_ids, int rows, int top_k, int experts,
                                     int *sorted_rows, int *slot_of, int *group_expert,
-                                    int *num_groups) {
+                                    int *num_groups, int first) {
     __shared__ int counts[MAX_EXPERTS];
     __shared__ int starts[MAX_EXPERTS + 1];
     __shared__ int before[MOE_SORT_WARPS][MAX_EXPERTS];
@@ -704,8 +708,11 @@ extern "C" __global__ void moe_sort(const int *topk_ids, int rows, int top_k, in
     for (int e = threadIdx.x; e < experts; e += threads)
         counts[e] = 0;
     __syncthreads();
-    for (int i = threadIdx.x; i < pairs; i += threads)
-        atomicAdd(&counts[topk_ids[i]], 1);
+    for (int i = threadIdx.x; i < pairs; i += threads) {
+        const int e = topk_ids[i] - first;
+        if (e >= 0 && e < experts)
+            atomicAdd(&counts[e], 1);
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         int at = 0;
@@ -725,7 +732,11 @@ extern "C" __global__ void moe_sort(const int *topk_ids, int rows, int top_k, in
             before[i / experts][i % experts] = 0;
         __syncthreads();
         const int i = base + threadIdx.x;
-        const int e = i < pairs ? topk_ids[i] : -1;
+        int e = i < pairs ? topk_ids[i] - first : -1;
+        if (e >= experts)
+            e = -1;
+        if (e < 0 && i < pairs)
+            slot_of[i] = -1;
         const unsigned same = __match_any_sync(0xffffffffu, e);
         const int rank = __popc(same & ((1u << lane) - 1));
         if (e >= 0 && rank == 0)
