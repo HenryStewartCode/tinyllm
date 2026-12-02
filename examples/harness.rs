@@ -937,6 +937,77 @@ fn main() {
                 }
             }
         }
+        // `linear PTX NAME BM BN THREADS BK ROWS...`: time a `tinyllm_linear` shape on Qwen2.5-7B's
+        // matrices (zeros), with ranges of an eighth of K.
+        "linear" => {
+            use tinyllm::cuda::{Arg, Gpu};
+            let gpu = Gpu::open().unwrap();
+            gpu.attach().unwrap();
+            let ptx = std::fs::read_to_string(&args[2]).unwrap();
+            let module = gpu.load_kernels(&ptx).unwrap();
+            let kernel = gpu.kernel(&module, &args[3]).unwrap();
+            let n = |i: usize| args[i].parse::<usize>().unwrap();
+            let (bm, bn, threads, bk) = (n(4), n(5), n(6), n(7));
+            for (m, k) in [(37888usize, 3584usize), (3584, 18944), (4608, 3584)] {
+                // Random bf16 values between -1 and 1: zeros would draw less power.
+                let random = |len: usize, seed: u64| -> Vec<u16> {
+                    let mut state = seed;
+                    (0..len)
+                        .map(|_| {
+                            state = state
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                            let v = ((state >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+                            (v.to_bits() >> 16) as u16
+                        })
+                        .collect()
+                };
+                let w = gpu.alloc(m * k / 2).unwrap();
+                gpu.write_now(w, &random(m * k, 1)).unwrap();
+                let x = gpu.alloc(512 * k / 2).unwrap();
+                gpu.write_now(x, &random(512 * k, 2)).unwrap();
+                let out = gpu.alloc(512 * m).unwrap();
+                gpu.zero(out, 512 * m).unwrap();
+                for rows in args[8..].iter().map(|a| a.parse::<usize>().unwrap()) {
+                    let call = [
+                        Arg::Ptr(w),
+                        Arg::Ptr(x),
+                        Arg::Ptr(out),
+                        Arg::Ptr(out),
+                        Arg::Int(m),
+                        Arg::Int(k),
+                        Arg::Int(rows),
+                        Arg::Int(k / bk / 8),
+                        Arg::Int(0),
+                        Arg::Int(0),
+                    ];
+                    let grid = [rows.div_ceil(bm), m / bn];
+                    // Long enough for the GPU to settle at its power limit.
+                    let warm = Instant::now();
+                    while warm.elapsed().as_secs_f64() < 3.0 {
+                        for _ in 0..50 {
+                            gpu.launch_blocks(kernel, grid, threads, &call).unwrap();
+                        }
+                        gpu.wait().unwrap();
+                    }
+                    let t0 = Instant::now();
+                    for _ in 0..500 {
+                        gpu.launch_blocks(kernel, grid, threads, &call).unwrap();
+                    }
+                    gpu.wait().unwrap();
+                    let dt = t0.elapsed().as_secs_f64() / 500.0;
+                    println!(
+                        "rows {rows:4} w {m}x{k}: {:6.3} ms {:6.1} TFLOPS {:5.0} GB/s",
+                        dt * 1e3,
+                        (2 * rows * m * k) as f64 / dt / 1e12,
+                        (2 * m * k) as f64 / dt / 1e9
+                    );
+                }
+                gpu.free(w).unwrap();
+                gpu.free(x).unwrap();
+                gpu.free(out).unwrap();
+            }
+        }
         // Compute-ceiling micro-tests: every block works on the same small data.
         "ceiling" => {
             use tinyllm::cuda::{Arg, Gpu};

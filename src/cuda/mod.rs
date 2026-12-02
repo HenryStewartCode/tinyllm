@@ -40,7 +40,7 @@ pub const KERNELS_PTX: &str = include_str!("kernels.ptx");
 // `kernelgen/` (its own package, not part of tinyllm's build), from `kernelgen/` with
 // `CUTE_MLIR_OPT` set to an `mlir-opt`:
 //   cargo run --release --bin tinyllm_linear -- ../src/cuda/linear.ptx \
-//       ../src/cuda/linear_64.ptx ../src/cuda/linear_64x32.ptx
+//       ../src/cuda/linear_64.ptx ../src/cuda/linear_64x32.ptx ../src/cuda/linear_128.ptx
 //   cargo run --release --bin tinyllm_linear_q4 -- ../src/cuda/linear_q4.ptx
 //   cargo run --release --bin tinyllm_attention -- ../src/cuda/attention.ptx
 //   cargo run --release --bin tinyllm_mla -- ../src/cuda/mla.ptx
@@ -54,6 +54,9 @@ pub const LINEAR_PTX: &str = include_str!("linear.ptx");
 /// same order.
 pub const LINEAR_64_PTX: &str = include_str!("linear_64.ptx");
 pub const LINEAR_64X32_PTX: &str = include_str!("linear_64x32.ptx");
+/// The same with blocks of 128 x 128 outputs and 8 warps (its fourth path), for the widest steps:
+/// it reads a step's rows from memory half as often for the same work.
+pub const LINEAR_128_PTX: &str = include_str!("linear_128.ptx");
 pub const LINEAR_Q4_PTX: &str = include_str!("linear_q4.ptx");
 /// cute-flashinfer's attention for tinyllm, one module per head size and GQA group
 /// (`kernelgen`'s `tinyllm_attention`), each after a line `// tinyllm module NAME`.
@@ -117,6 +120,10 @@ const LINEAR_BLOCKS_PER_SM: usize = 4;
 /// For tests: 1 forces `tinyllm_linear` wherever the shape allows it, 2 forces `matmul_split`,
 /// 3 forces `matmul_ranged`.
 static LINEAR_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// For tests: with `LINEAR_CHOICE` 1, which of `tinyllm_linear`'s block shapes to force (their
+/// place in `launch_matmul`'s list), or `usize::MAX` for the usual choice.
+static LINEAR_SHAPE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// The most tokens read back per row when the rest can't matter. It's plenty for most text, and
 /// if a row has more in contention, all its logits are read after all.
@@ -392,6 +399,7 @@ struct Kernels {
     matmul_bf16_4: Kernel,
     linear: Kernel,
     linear_64: Kernel,
+    linear_128: Kernel,
     linear_64x32: Kernel,
     linear_q4: Kernel,
     queries_bf16: Kernel,
@@ -479,6 +487,7 @@ impl Kernels {
             matmul_bf16_4: gpu.kernel(module, "matmul_bf16_4")?,
             linear: gpu.kernel(&gpu.load_kernels(LINEAR_PTX)?, "tinyllm_linear")?,
             linear_64: gpu.kernel(&gpu.load_kernels(LINEAR_64_PTX)?, "tinyllm_linear_64")?,
+            linear_128: gpu.kernel(&gpu.load_kernels(LINEAR_128_PTX)?, "tinyllm_linear_128")?,
             linear_64x32: gpu
                 .kernel(&gpu.load_kernels(LINEAR_64X32_PTX)?, "tinyllm_linear_64x32")?,
             linear_q4: gpu.kernel(&gpu.load_kernels(LINEAR_Q4_PTX)?, "tinyllm_linear_q4")?,
@@ -3513,13 +3522,24 @@ struct StepPointers {
 
 /// Blocks per multiprocessor a `tinyllm_linear` variant needs to be chosen (`TINYLLM_LINEAR_BLOCKS`
 /// to try others).
-fn linear_blocks_per_sm() -> usize {
-    static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn linear_blocks_per_sm() -> f64 {
+    static BLOCKS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *BLOCKS.get_or_init(|| {
         std::env::var("TINYLLM_LINEAR_BLOCKS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(0.5)
+    })
+}
+
+/// The fewest rows a step needs for `tinyllm_linear` (`TINYLLM_LINEAR_MIN` to try others).
+fn linear_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("TINYLLM_LINEAR_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2 * TILE + 1)
     })
 }
 
@@ -3639,29 +3659,40 @@ fn launch_matmul(
         let chunks = w.cols.div_ceil(TILE);
         // The largest blocks that still give the GPU enough of them, for steps past 32 rows.
         let choice = LINEAR_CHOICE.load(std::sync::atomic::Ordering::Relaxed);
-        let enough = linear_blocks_per_sm() * gpu.multiprocessors();
+        let enough = (linear_blocks_per_sm() * gpu.multiprocessors() as f64) as usize;
         let tiles = [
-            (kernels.linear, LINEAR_ROWS, LINEAR_COLUMNS),
-            (kernels.linear_64, 64, 64),
-            (kernels.linear_64x32, 64, 32),
+            (kernels.linear_128, 128, 128, 256),
+            (kernels.linear, LINEAR_ROWS, LINEAR_COLUMNS, 128),
+            (kernels.linear_64, 64, 64, 128),
+            (kernels.linear_64x32, 64, 32, 128),
         ];
         let shape = tiles
             .iter()
-            .filter(|&&(_, _, bn)| w.rows.is_multiple_of(bn) && w.cols.is_multiple_of(2 * TILE))
-            .find(|&&(_, bm, bn)| batch.div_ceil(bm) * (w.rows / bn) >= enough)
+            .filter(|&&(_, _, bn, _)| w.rows.is_multiple_of(bn) && w.cols.is_multiple_of(2 * TILE))
+            // Not 128-row blocks where 64-row ones would multiply fewer rows of padding.
+            .filter(|&&(_, bm, _, _)| batch.next_multiple_of(bm) == batch.next_multiple_of(64))
+            .find(|&&(_, bm, bn, _)| batch.div_ceil(bm) * (w.rows / bn) >= enough)
             .or(match choice {
                 1 => tiles
                     .iter()
                     .rev()
-                    .find(|&&(_, _, bn)| w.rows.is_multiple_of(bn)),
+                    .find(|&&(_, _, bn, _)| w.rows.is_multiple_of(bn)),
                 _ => None,
             })
-            .filter(|_| choice == 1 || (choice == 0 && batch > 2 * TILE && linear_small()));
-        if let Some(&(kernel, bm, bn)) = shape.filter(|_| w.cols.is_multiple_of(2 * TILE)) {
+            .map(|found| {
+                let forced = LINEAR_SHAPE.load(std::sync::atomic::Ordering::Relaxed);
+                match tiles.get(forced) {
+                    Some(tile) if choice == 1 && w.rows.is_multiple_of(tile.2) => tile,
+                    _ => found,
+                }
+            })
+            .filter(|_| choice == 1 || (choice == 0 && batch >= linear_min() && linear_small()));
+        if let Some(&(kernel, bm, bn, threads)) = shape.filter(|_| w.cols.is_multiple_of(2 * TILE))
+        {
             return gpu.launch_blocks(
                 kernel,
                 [batch.div_ceil(bm), w.rows / bn],
-                128,
+                threads,
                 &[
                     Arg::Ptr(w.data),
                     Arg::Ptr(x),
@@ -5409,6 +5440,7 @@ mod tests {
             (192, 96, 130),
             (64, 896, 200),
             (128, 4864, 70),
+            (256, 160, 300),
         ] {
             for (use_bias, accumulate, quantized) in [
                 (false, false, false),
@@ -5492,6 +5524,19 @@ mod tests {
                 use std::sync::atomic::Ordering::Relaxed;
                 LINEAR_CHOICE.store(1, Relaxed);
                 let large = step(0, rows);
+                // Each of `tinyllm_linear`'s block shapes that fits.
+                for shape in 0..4 {
+                    LINEAR_SHAPE.store(shape, Relaxed);
+                    let forced = step(0, rows);
+                    assert!(
+                        forced
+                            .iter()
+                            .zip(&large)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{m}x{n}, {rows} rows, bias {use_bias}, 4-bit {quantized}: block shape {shape}"
+                    );
+                }
+                LINEAR_SHAPE.store(usize::MAX, Relaxed);
                 LINEAR_CHOICE.store(3, Relaxed);
                 let ranged = step(0, rows);
                 for (i, (a, b)) in ranged.iter().zip(&large).enumerate() {

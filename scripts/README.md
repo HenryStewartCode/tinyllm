@@ -39,6 +39,7 @@ laptops slow their GPU as it warms, so timings there are best taken from a cool 
 | `client.py BASE_URL/v1` | The `openai` client end to end. |
 | `speculative_test.py PLAIN SPEC [concurrency]` | Speculative decoding changes nothing but speed: the same 20 requests (greedy and sampled, thinking included) to a server without it and one with it give identical replies; also throughput and how many guesses were right. `PLAIN --save FILE` keeps the replies for comparing later, when the two servers don't fit on one GPU. |
 | `harness eagle MODEL HEAD TOKENS...` | An EAGLE-3 head against its model: how often its first guess is the model's own next token over a text (`EAGLE_LAYERS=a,b,c` tries other layers), and a few guesses drafted on from the end. |
+| `harness linear PTX NAME BM BN THREADS BK ROWS...` | One `tinyllm_linear` block shape (`kernelgen`'s `tinyllm_linear --try NAME BM BN BK STAGES WARPS_M WARPS_N PTX`) timed on Qwen2.5-7B's matrix sizes, sustained and with random data. |
 | `load.py BASE_URL MAX_TOKENS CONCURRENCY...` | Throughput at several levels of concurrency. |
 | `ttft.py BASE_URL` | Time to first token for a long shared prompt, cold and cached. |
 | `pressure.py` | Retraction and resumption when the KV cache is too small. |

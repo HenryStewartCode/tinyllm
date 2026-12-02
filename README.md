@@ -843,6 +843,39 @@ to 191 tok/s.
 A grouped GEMM for experts written with cute-rs (`kernelgen`'s `tinyllm_moe_linear`) was tried for MoE prompts on the earlier
 H100 and changed nothing (0.86 s against 0.87 s on Qwen3-30B-A3B), so it isn't used.
 
+On an RTX PRO 4000 Blackwell (24 GB, 70 SMs, 145 W), against SGLang 0.5.23 with the same client,
+total tokens per second (128-token replies):
+
+| Concurrent requests | Qwen2.5-7B, tinyllm | SGLang | Qwen2.5-0.5B, tinyllm | SGLang |
+|---|---|---|---|---|
+| 1 | 40 | 41 | 412 | 406 |
+| 8 | 308 | 313 | | |
+| 16 | | | 5,850 | 5,415 |
+| 32 | 1,055 | 1,152 | | |
+| 64 | 1,814 | 2,087 | 15,349 | 3,399 |
+| 128 | 2,752 | 3,312 | 20,462 | |
+| 256 | 3,185 | 3,003 | 25,724 | 9,957 |
+
+A 7B model's matrices are large enough that how `tinyllm_linear` is used decides its speed from
+33 requests up, and three changes there took 64, 128 and 256 requests from 1,350, 2,140 and 2,500
+tok/s to the figures above (Qwen2.5-0.5B at 256: from 22,300):
+
+- **Blocks no taller than the step needs.** A step of 33 to 64 rows ran in 128-row blocks, half
+  of each padding.
+- **`tinyllm_linear` for more matrices.** It was only chosen where its blocks numbered at least
+  twice the GPU's multiprocessors; a quarter of that is enough, since a wide matrix keeps each
+  block busy for long. Qwen2.5-7B's 3,584 x 18,944 `down_proj` at 64 rows: 0.40 ms to 0.29.
+- **A fourth shape, 128 x 128 outputs with 8 warps** (`tinyllm_linear_128`), for steps past 64
+  rows: a block reads the step's rows half as often for the same products. The 37,888 x 3,584
+  gate-and-up matrix at 256 rows: 1.35 ms to 1.07.
+
+This card runs at its power limit under load and slows its clock to stay there, so a kernel's
+speed is set by the work it does per joule, and timings of short bursts, or with zeros for data,
+come out a quarter too fast. Measured sustained with random data (`harness linear`), PyTorch's
+matmul (cuBLAS) takes 0.88 ms for that last product, so `tinyllm_linear` is still 1.2x behind
+it there, and 1.15-1.35x at 128 rows; that is what is left of the gap to SGLang at 64 and 128
+requests. Wider K steps, more stages, and 256-row or 256-column blocks were no faster.
+
 These requests set only a temperature. SmolLM2 has no sampling defaults of its own, so its tokens
 are drawn on the GPU. Qwen2.5's generation config adds top-k, top-p and a repetition penalty, so
 there the GPU narrows each row to its candidates instead.
@@ -1018,7 +1051,7 @@ speed is level on those models; what's missing is breadth.
 Biggest gaps first, the plan is: the experts' matmul for DeepSeek and other mixtures of experts
 (DeepSeek-V2-Lite 1.2x behind SGLang at one request and 1.4x at 256 on an H100, 1.6-2x decoding
 after a long prompt), dense models' throughput at
-256 requests (1.3x behind on Qwen2.5-0.5B), the rest of the attention gap on long prompts, checking
+256 requests (1.3x behind on Qwen2.5-0.5B on an H100) and a 7B model's at 32 to 128 (1.1-1.2x behind on a 24 GB card), the rest of the attention gap on long prompts, checking
 EAGLE trees' tokens once each, DeepSeek's multi-token prediction, then GPT-OSS on the Apple GPU.
 
 Other limitations: only BPE tokenizers are supported (not SentencePiece Unigram or WordPiece,

@@ -61,181 +61,199 @@ pub fn build() -> Kernel {
 /// for steps with fewer rows or narrower matrices. The tile shape doesn't change the order a
 /// result is added up in, so every variant gives the same bits.
 pub fn build_tiles(name: &str, bm: usize, bn: usize) -> Kernel {
-    Kernel::builder(name).block_dim([128, 1, 1]).build(|| {
-        let w = param_ptr::<BF16>("w");
-        let x = param_ptr::<BF16>("x");
-        let out = param_ptr::<f32>("out");
-        let bias = param_ptr::<f32>("bias");
-        let m = param_extent("m", bn);
-        let k = param_extent("k", BK);
-        let rows = param_scalar::<i32>("rows");
-        let range_tiles = param_scalar::<i32>("range_tiles");
-        let accumulate = param_scalar::<i32>("accumulate");
-        let has_bias = param_scalar::<i32>("has_bias");
+    build_shape(name, bm, bn, BK, STAGES, (2, 2))
+}
 
-        let a = tiled(&x, k);
-        let b = tiled(&w, k);
-        let c = make_tensor(&out, Layout::with_strides((BOUND, BOUND), (m, 1)));
-        // The bias, the same for every row.
-        let bias = make_tensor(&bias, Layout::with_strides((BOUND, BOUND), (0, 1)));
-        let ids = make_identity_tensor((BOUND, BOUND));
+/// [`build_tiles`] with `bk` columns of K a step, `stages` steps in shared memory and a block of
+/// `warps.0 x warps.1` warps (rows by columns of the output).
+pub fn build_shape(
+    name: &str,
+    bm: usize,
+    bn: usize,
+    bk: usize,
+    stages: usize,
+    warps: (usize, usize),
+) -> Kernel {
+    let threads = 32 * warps.0 * warps.1;
+    Kernel::builder(name)
+        .block_dim([threads as u32, 1, 1])
+        .build(|| {
+            let w = param_ptr::<BF16>("w");
+            let x = param_ptr::<BF16>("x");
+            let out = param_ptr::<f32>("out");
+            let bias = param_ptr::<f32>("bias");
+            let m = param_extent("m", bn);
+            let k = param_extent("k", bk);
+            let rows = param_scalar::<i32>("rows");
+            let range_tiles = param_scalar::<i32>("range_tiles");
+            let accumulate = param_scalar::<i32>("accumulate");
+            let has_bias = param_scalar::<i32>("has_bias");
 
-        let tid = thread_idx().x;
-        let bid = block_idx();
-        let cta = (bid.x, bid.y, ..);
-        let g_a = local_tile_proj(&a, (bm, bn, BK), cta, &[true, false, true]);
-        let g_b = local_tile_proj(&b, (bm, bn, BK), cta, &[false, true, true]);
-        let g_c = local_tile_proj(&c, (bm, bn, BK), cta, &[true, true, false]);
-        let g_bias = local_tile_proj(&bias, (bm, bn, BK), cta, &[true, true, false]);
-        let g_ids = local_tile_proj(&ids, (bm, bn, BK), cta, &[true, true, false]);
-        let k_tiles = k / BK as i32;
+            let a = tiled(&x, k);
+            let b = tiled(&w, k);
+            let c = make_tensor(&out, Layout::with_strides((BOUND, BOUND), (m, 1)));
+            // The bias, the same for every row.
+            let bias = make_tensor(&bias, Layout::with_strides((BOUND, BOUND), (0, 1)));
+            let ids = make_identity_tensor((BOUND, BOUND));
 
-        let atom = Layout::row_major((8, 32));
-        let sw = make_swizzle(2, 3, 3);
-        let s_a = make_smem_tensor::<BF16>(make_composed_layout(
-            sw,
-            0,
-            tile_to_shape(&atom, (bm, BK, STAGES)),
-        ));
-        let s_b = make_smem_tensor::<BF16>(make_composed_layout(
-            sw,
-            0,
-            tile_to_shape(&atom, (bn, BK, STAGES)),
-        ));
+            let tid = thread_idx().x;
+            let bid = block_idx();
+            let cta = (bid.x, bid.y, ..);
+            let g_a = local_tile_proj(&a, (bm, bn, bk), cta, &[true, false, true]);
+            let g_b = local_tile_proj(&b, (bm, bn, bk), cta, &[false, true, true]);
+            let g_c = local_tile_proj(&c, (bm, bn, bk), cta, &[true, true, false]);
+            let g_bias = local_tile_proj(&bias, (bm, bn, bk), cta, &[true, true, false]);
+            let g_ids = local_tile_proj(&ids, (bm, bn, bk), cta, &[true, true, false]);
+            let k_tiles = k / bk as i32;
 
-        let g2s_atom = make_copy_atom::<BF16>(CopyOp::CpAsync {
-            bytes: 16,
-            bypass_l1: true,
-        });
-        let g2s = make_tiled_copy_tv(
-            &g2s_atom,
-            &Layout::row_major((32, 4)),
-            &Layout::row_major((1, 8)),
-        );
-        let thr_g2s = g2s.get_slice(tid);
-        let t_a_g = thr_g2s.partition_s(&g_a);
-        let t_a_s = thr_g2s.partition_d(&s_a);
-        let t_b_g = thr_g2s.partition_s(&g_b);
-        let t_b_s = thr_g2s.partition_d(&s_b);
+            let atom = Layout::row_major((8, 32));
+            let sw = make_swizzle(2, 3, 3);
+            let s_a = make_smem_tensor::<BF16>(make_composed_layout(
+                sw,
+                0,
+                tile_to_shape(&atom, (bm, bk, stages)),
+            ));
+            let s_b = make_smem_tensor::<BF16>(make_composed_layout(
+                sw,
+                0,
+                tile_to_shape(&atom, (bn, bk, stages)),
+            ));
 
-        let mma = make_tiled_mma(
-            make_mma_atom(MmaOp::Sm80(MmaKind::M16N8K16F32BF16)),
-            Layout::col_major((2, 2, 1)),
-        );
-        let thr_mma = mma.get_slice(tid);
-        let r_a = thr_mma.partition_fragment_a::<BF16, _>(&s_a.slice((.., .., 0)));
-        let r_b = thr_mma.partition_fragment_b::<BF16, _>(&s_b.slice((.., .., 0)));
-        let t_c_g = thr_mma.partition_c(&g_c);
-        let t_bias = thr_mma.partition_c(&g_bias);
-        let t_ids = thr_mma.partition_c(&g_ids);
-        // `acc` holds the current range's sum, `total` the earlier ranges'.
-        let acc = thr_mma.partition_fragment_c::<f32, _>(&g_c);
-        let total = thr_mma.partition_fragment_c::<f32, _>(&g_c);
-        acc.fill(0.0);
-        total.fill(0.0);
-
-        let s2r_a = make_tiled_copy_a(
-            &make_copy_atom::<BF16>(CopyOp::LdMatrix {
-                num: 4,
-                trans: false,
-            }),
-            &mma,
-        );
-        let s2r_b = make_tiled_copy_b(
-            &make_copy_atom::<BF16>(CopyOp::LdMatrix {
-                num: 2,
-                trans: false,
-            }),
-            &mma,
-        );
-        let thr_s2r_a = s2r_a.get_slice(tid);
-        let thr_s2r_b = s2r_b.get_slice(tid);
-        let t_a_s_view = thr_s2r_a.partition_s(&s_a);
-        let t_b_s_view = thr_s2r_b.partition_s(&s_b);
-        let r_a_view = thr_s2r_a.retile_d(&r_a);
-        let r_b_view = thr_s2r_b.retile_d(&r_b);
-        let k_blocks = r_a.shape().mode(2).size();
-
-        for s in 0..STAGES - 1 {
-            if_(Int32::from(s).lt(k_tiles), || {
-                copy(
-                    &g2s,
-                    &t_a_g.slice((.., .., .., s)),
-                    &t_a_s.slice((.., .., .., s)),
-                );
-                copy(
-                    &g2s,
-                    &t_b_g.slice((.., .., .., s)),
-                    &t_b_s.slice((.., .., .., s)),
-                );
+            let g2s_atom = make_copy_atom::<BF16>(CopyOp::CpAsync {
+                bytes: 16,
+                bypass_l1: true,
             });
-            cp_async_commit_group();
-        }
+            let g2s = make_tiled_copy_tv(
+                &g2s_atom,
+                &Layout::row_major((threads * 8 / bk, bk / 8)),
+                &Layout::row_major((1, 8)),
+            );
+            let thr_g2s = g2s.get_slice(tid);
+            let t_a_g = thr_g2s.partition_s(&g_a);
+            let t_a_s = thr_g2s.partition_d(&s_a);
+            let t_b_g = thr_g2s.partition_s(&g_b);
+            let t_b_s = thr_g2s.partition_d(&s_b);
 
-        let (_acc, total) = for_range_carry(0, k_tiles, 1, (acc, total), |k_tile, (acc, total)| {
-            cp_async_wait_group((STAGES - 2) as u32);
-            sync_threads();
+            let mma = make_tiled_mma(
+                make_mma_atom(MmaOp::Sm80(MmaKind::M16N8K16F32BF16)),
+                Layout::col_major((warps.0, warps.1, 1)),
+            );
+            let thr_mma = mma.get_slice(tid);
+            let r_a = thr_mma.partition_fragment_a::<BF16, _>(&s_a.slice((.., .., 0)));
+            let r_b = thr_mma.partition_fragment_b::<BF16, _>(&s_b.slice((.., .., 0)));
+            let t_c_g = thr_mma.partition_c(&g_c);
+            let t_bias = thr_mma.partition_c(&g_bias);
+            let t_ids = thr_mma.partition_c(&g_ids);
+            // `acc` holds the current range's sum, `total` the earlier ranges'.
+            let acc = thr_mma.partition_fragment_c::<f32, _>(&g_c);
+            let total = thr_mma.partition_fragment_c::<f32, _>(&g_c);
+            total.fill(0.0);
 
-            let next = k_tile + (STAGES - 1) as i32;
-            if_(next.lt(k_tiles), || {
-                let stage = next % STAGES as i32;
-                copy(
-                    &g2s,
-                    &t_a_g.slice((.., .., .., next)),
-                    &t_a_s.slice((.., .., .., stage)),
-                );
-                copy(
-                    &g2s,
-                    &t_b_g.slice((.., .., .., next)),
-                    &t_b_s.slice((.., .., .., stage)),
-                );
-            });
-            cp_async_commit_group();
+            let s2r_a = make_tiled_copy_a(
+                &make_copy_atom::<BF16>(CopyOp::LdMatrix {
+                    num: 4,
+                    trans: false,
+                }),
+                &mma,
+            );
+            let s2r_b = make_tiled_copy_b(
+                &make_copy_atom::<BF16>(CopyOp::LdMatrix {
+                    num: 2,
+                    trans: false,
+                }),
+                &mma,
+            );
+            let thr_s2r_a = s2r_a.get_slice(tid);
+            let thr_s2r_b = s2r_b.get_slice(tid);
+            let t_a_s_view = thr_s2r_a.partition_s(&s_a);
+            let t_b_s_view = thr_s2r_b.partition_s(&s_b);
+            let r_a_view = thr_s2r_a.retile_d(&r_a);
+            let r_b_view = thr_s2r_b.retile_d(&r_b);
+            let k_blocks = r_a.shape().mode(2).size();
 
-            let stage = k_tile % STAGES as i32;
-            for kb in 0..k_blocks {
-                copy(
-                    &s2r_a,
-                    &t_a_s_view.slice((.., .., kb, stage)),
-                    &r_a_view.slice((.., .., kb)),
-                );
-                copy(
-                    &s2r_b,
-                    &t_b_s_view.slice((.., .., kb, stage)),
-                    &r_b_view.slice((.., .., kb)),
-                );
-                gemm(
-                    &mma,
-                    &acc,
-                    &r_a.slice((.., .., kb)),
-                    &r_b.slice((.., .., kb)),
-                    &acc,
-                );
+            for s in 0..stages - 1 {
+                if_(Int32::from(s).lt(k_tiles), || {
+                    copy(
+                        &g2s,
+                        &t_a_g.slice((.., .., .., s)),
+                        &t_a_s.slice((.., .., .., s)),
+                    );
+                    copy(
+                        &g2s,
+                        &t_b_g.slice((.., .., .., s)),
+                        &t_b_s.slice((.., .., .., s)),
+                    );
+                });
+                cp_async_commit_group();
             }
 
-            // At the end of a range, add its sum to the total and start the next from zero.
-            let done = k_tile + 1;
-            let end = (done % range_tiles).eq(0) | done.eq(k_tiles);
-            for i in 0..acc.size() {
-                let (sum, t) = (acc.load(i), total.load(i));
-                total.store(i, select(end, t + sum, t));
-                acc.store(i, select(end, 0.0f32, sum));
-            }
-            (acc, total)
-        });
+            // A range at a time: its sum from zero, then added to the total.
+            let ranges = (k_tiles + range_tiles - 1) / range_tiles;
+            let total = for_range_carry(0, ranges, 1, total, |range, total| {
+                let first = range * range_tiles;
+                let end = first + range_tiles;
+                let end = select(end.lt(k_tiles), end, k_tiles);
+                acc.fill(0.0);
+                let acc = for_range_carry(first, end, 1, acc.clone(), |k_tile, acc| {
+                    cp_async_wait_group((stages - 2) as u32);
+                    sync_threads();
 
-        for i in 0..total.size() {
-            if_(elem_less(t_ids.coord(i), (rows, m)), || {
-                if_(accumulate.ne(0), || {
-                    t_c_g.store(i, t_c_g.load(i) + total.load(i))
+                    let next = k_tile + (stages - 1) as i32;
+                    if_(next.lt(k_tiles), || {
+                        let stage = next % stages as i32;
+                        copy(
+                            &g2s,
+                            &t_a_g.slice((.., .., .., next)),
+                            &t_a_s.slice((.., .., .., stage)),
+                        );
+                        copy(
+                            &g2s,
+                            &t_b_g.slice((.., .., .., next)),
+                            &t_b_s.slice((.., .., .., stage)),
+                        );
+                    });
+                    cp_async_commit_group();
+
+                    let stage = k_tile % stages as i32;
+                    for kb in 0..k_blocks {
+                        copy(
+                            &s2r_a,
+                            &t_a_s_view.slice((.., .., kb, stage)),
+                            &r_a_view.slice((.., .., kb)),
+                        );
+                        copy(
+                            &s2r_b,
+                            &t_b_s_view.slice((.., .., kb, stage)),
+                            &r_b_view.slice((.., .., kb)),
+                        );
+                        gemm(
+                            &mma,
+                            &acc,
+                            &r_a.slice((.., .., kb)),
+                            &r_b.slice((.., .., kb)),
+                            &acc,
+                        );
+                    }
+                    acc
                 });
-                if_(accumulate.eq(0), || t_c_g.store(i, total.load(i)));
-                if_(has_bias.ne(0), || {
-                    t_c_g.store(i, t_c_g.load(i) + t_bias.load(i))
-                });
+                for i in 0..acc.size() {
+                    total.store(i, total.load(i) + acc.load(i));
+                }
+                total
             });
-        }
-    })
+
+            for i in 0..total.size() {
+                if_(elem_less(t_ids.coord(i), (rows, m)), || {
+                    if_(accumulate.ne(0), || {
+                        t_c_g.store(i, t_c_g.load(i) + total.load(i))
+                    });
+                    if_(accumulate.eq(0), || t_c_g.store(i, total.load(i)));
+                    if_(has_bias.ne(0), || {
+                        t_c_g.store(i, t_c_g.load(i) + t_bias.load(i))
+                    });
+                });
+            }
+        })
 }
 
 /// `rows x k` values in tinyllm's tile layout (rows padded to `padded`), from
@@ -279,7 +297,7 @@ fn small_integers(len: usize, seed: u64) -> Vec<f32> {
 #[allow(clippy::too_many_arguments)]
 fn check(
     kernel: &Kernel,
-    (bm, bn): (usize, usize),
+    (bm, bn, threads): (usize, usize, usize),
     rows: usize,
     m: usize,
     k: usize,
@@ -305,7 +323,7 @@ fn check(
     ];
     let launch = LaunchConfig::new(
         [padded.div_ceil(bm) as u32, (m / bn) as u32, 1],
-        [128, 1, 1],
+        [threads as u32, 1, 1],
     );
     kernel
         .simulate(launch, &mut args)
@@ -339,20 +357,51 @@ fn check(
 }
 
 /// The variants, in the order their PTX paths are given: `tinyllm_linear` (128 x 64 blocks),
-/// `tinyllm_linear_64` (64 x 64) and `tinyllm_linear_64x32` (64 x 32).
-const VARIANTS: [(&str, usize, usize); 3] = [
-    ("tinyllm_linear", BM, BN),
-    ("tinyllm_linear_64", 64, 64),
-    ("tinyllm_linear_64x32", 64, 32),
+/// `tinyllm_linear_64` (64 x 64), `tinyllm_linear_64x32` (64 x 32) and `tinyllm_linear_128`
+/// (128 x 128, with 8 warps where the others have 4).
+const VARIANTS: [(&str, usize, usize, (usize, usize)); 4] = [
+    ("tinyllm_linear", BM, BN, (2, 2)),
+    ("tinyllm_linear_64", 64, 64, (2, 2)),
+    ("tinyllm_linear_64x32", 64, 32, (2, 2)),
+    ("tinyllm_linear_128", 128, 128, (2, 4)),
 ];
 
 fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();
-    for (i, &(name, bm, bn)) in VARIANTS.iter().enumerate() {
-        let kernel = build_tiles(name, bm, bn);
-        check(&kernel, (bm, bn), 128, 64, 64, 1, false, false);
-        check(&kernel, (bm, bn), 100, 128, 96, 2, true, true);
-        check(&kernel, (bm, bn), 200, 64, 160, 3, false, true);
+    // `--try NAME BM BN BK STAGES WARPS_M WARPS_N PATH`: one shape to time, unchecked.
+    if paths.first().is_some_and(|a| a == "--try") {
+        let n = |i: usize| paths[i].parse::<usize>().unwrap();
+        let kernel = build_shape(&paths[1], n(2), n(3), n(4), n(5), (n(6), n(7)));
+        check(
+            &kernel,
+            (n(2), n(3), 32 * n(6) * n(7)),
+            2 * n(2),
+            2 * n(3),
+            4 * n(4),
+            3,
+            true,
+            true,
+        );
+        let tc = Toolchain::discover().expect("mlir-opt is needed for PTX (set CUTE_MLIR_OPT)");
+        let ptx = kernel.compile_ptx(&tc, Arch::Sm80).unwrap();
+        std::fs::write(&paths[8], &ptx).expect("write the PTX");
+        return;
+    }
+    for (i, &(name, bm, bn, warps)) in VARIANTS.iter().enumerate() {
+        let kernel = build_shape(name, bm, bn, BK, STAGES, warps);
+        let threads = 32 * warps.0 * warps.1;
+        check(
+            &kernel,
+            (bm, bn, threads),
+            128,
+            bn.max(64),
+            64,
+            1,
+            false,
+            false,
+        );
+        check(&kernel, (bm, bn, threads), 100, 128, 96, 2, true, true);
+        check(&kernel, (bm, bn, threads), 200, 128, 160, 3, false, true);
         if let Some(path) = paths.get(i) {
             let tc = Toolchain::discover().expect("mlir-opt is needed for PTX (set CUTE_MLIR_OPT)");
             let ptx = kernel
