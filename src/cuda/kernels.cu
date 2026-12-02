@@ -1140,7 +1140,8 @@ extern "C" __global__ void rope_store_bf16(float *qkv, int stride, const float *
                                            int head_dim, const int *write_slots,
                                            __nv_bfloat16 *k_pool, __nv_bfloat16 *v_pool,
                                            int kv_chunks) {
-    const int row = blockIdx.x, lane = threadIdx.x, half = head_dim / 2;
+    // Any number of threads a block: each takes every `blockDim.x`-th element.
+    const int row = blockIdx.x, lane = threadIdx.x, half = head_dim / 2, step = blockDim.x;
     const int kv_dim = n_kv_heads * head_dim;
     float *queries = qkv + (size_t)row * stride;
     const float *keys = queries + n_heads * head_dim;
@@ -1149,21 +1150,21 @@ extern "C" __global__ void rope_store_bf16(float *qkv, int stride, const float *
     const float *s = sin_table + (size_t)row * half;
     const int slot = write_slots[row];
 
-    for (int t = lane; t < n_heads * half; t += WARP) {
+    for (int t = lane; t < n_heads * half; t += step) {
         const int i = t % half;
         float *head = queries + (t / half) * head_dim;
         const float a = head[i], b = head[i + half];
         head[i] = a * c[i] - b * s[i];
         head[i + half] = b * c[i] + a * s[i];
     }
-    for (int t = lane; t < n_kv_heads * half; t += WARP) {
+    for (int t = lane; t < n_kv_heads * half; t += step) {
         const int i = t % half, offset = (t / half) * head_dim;
         const float a = keys[offset + i], b = keys[offset + i + half];
         k_pool[tile_index(slot, offset + i, kv_chunks)] = __float2bfloat16(a * c[i] - b * s[i]);
         k_pool[tile_index(slot, offset + i + half, kv_chunks)] =
             __float2bfloat16(b * c[i] + a * s[i]);
     }
-    for (int i = lane; i < kv_dim; i += WARP)
+    for (int i = lane; i < kv_dim; i += step)
         v_pool[tile_index(slot, i, kv_chunks)] = __float2bfloat16(values[i]);
 }
 

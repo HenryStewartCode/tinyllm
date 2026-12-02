@@ -102,8 +102,22 @@ const MLA_BLOCKS_PER_SM: usize = 2;
 /// Packed query rows per block of the attention kernel (`tinyllm::CTA_TILE_Q`).
 const FLASH_TILE_Q: usize = 64;
 /// Tokens per chunk the attention kernel splits a sequence's keys into, from position 0. Fixed,
-/// so a row's result doesn't depend on its step.
-const FLASH_CHUNK: usize = 2048;
+/// so a row's result doesn't depend on its step. A block reads one chunk, so smaller chunks put
+/// more blocks to reading one row's keys when decoding (Qwen3-0.6B on an RTX PRO 4000, after
+/// 3,100 tokens: 245 tok/s with 2,048, 275 with 1,024), and cost long prompts more partial
+/// results (23,100 tokens: 8% slower to the first token; with 512, 25%).
+const FLASH_CHUNK: usize = 1024;
+
+/// `FLASH_CHUNK`, or `TINYLLM_FLASH_CHUNK` to try others.
+fn flash_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("TINYLLM_FLASH_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(FLASH_CHUNK)
+    })
+}
 /// Rows of partial states the attention kernel has room for; a step that needs more is split
 /// into several launches.
 const FLASH_SCRATCH_ROWS: usize = 8192;
@@ -1615,9 +1629,12 @@ impl CudaBackend {
             Arg::Int(kv_dim / TILE),
         ];
         match self.precision {
-            Precision::Bf16 => self
-                .gpu
-                .launch(self.kernels.rope_store_bf16, [batch, 1], &args),
+            // 256 threads a row: with one warp this was 15 of a layer's 90 microseconds for
+            // one request on Qwen3-0.6B.
+            Precision::Bf16 => {
+                self.gpu
+                    .launch_blocks(self.kernels.rope_store_bf16, [batch, 1], ROW_THREADS, &args)
+            }
             Precision::F32 => self
                 .gpu
                 .launch(self.kernels.rope_store, [batch, 1], &args[..10]),
@@ -2608,7 +2625,7 @@ impl CudaBackend {
             &slots,
             flash.group,
             FLASH_TILE_Q,
-            FLASH_CHUNK,
+            flash_chunk(),
             TILE,
             FLASH_SCRATCH_ROWS,
         );
@@ -2714,7 +2731,10 @@ impl CudaBackend {
                 Arg::Int(q_dim),
             ],
         )?;
-        let blocks = FLASH_BLOCKS_PER_SM * self.gpu.multiprocessors();
+        // No more blocks than a step of this many rows can use (a row of 65,000 tokens has 32
+        // chunks; with more, blocks take several): for one row, the thousands of idle blocks
+        // of the full grid took longer to start than the attention itself.
+        let blocks = (FLASH_BLOCKS_PER_SM * self.gpu.multiprocessors()).min(32 * batch);
         for launch in &flash.launches {
             self.gpu.launch_full(
                 flash.kernel,
@@ -2740,7 +2760,7 @@ impl CudaBackend {
                     Arg::Ptr(launch.merge_start),
                     Arg::Int(self.n_kv_heads),
                     Arg::Float(scale * std::f32::consts::LOG2_E),
-                    Arg::Int(FLASH_CHUNK),
+                    Arg::Int(flash_chunk()),
                     Arg::Float(scale),
                     Arg::Int(u32::MAX as usize),
                     Arg::Ptr(Pointer::NULL),

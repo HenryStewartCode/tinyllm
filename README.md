@@ -749,7 +749,7 @@ Attention now goes through cute-rs's port of FlashInfer's prefill kernel (built 
 `kernelgen/src/attention.rs`, checked in here as `src/cuda/attention.ptx`), reading tinyllm's KV cache in
 place, for every row of a step: prompts, rows checking speculative guesses and generation alike.
 What FlashInfer chooses per batch is fixed instead, so a row's result doesn't depend on what else
-is in its step: one tile shape (64 packed query rows), and keys always split into chunks of 2,048
+is in its step: one tile shape (64 packed query rows), and keys always split into chunks of 1,024
 tokens counted from position 0, each chunk's partial result merged by tinyllm in order (chunks
 past a row's causal reach are skipped). Speculative replies stay identical to plain decoding.
 Models it doesn't cover yet (sliding windows, soft-capping, attention sinks, latent attention,
@@ -848,13 +848,13 @@ total tokens per second (128-token replies):
 
 | Concurrent requests | Qwen2.5-7B, tinyllm | SGLang | Qwen2.5-0.5B, tinyllm | SGLang |
 |---|---|---|---|---|
-| 1 | 40 | 41 | 412 | 406 |
+| 1 | 41 | 41 | 425 | 406 |
 | 8 | 308 | 313 | | |
-| 16 | | | 5,850 | 5,415 |
-| 32 | 1,055 | 1,152 | | |
-| 64 | 1,814 | 2,087 | 15,349 | 3,399 |
-| 128 | 2,752 | 3,312 | 20,462 | |
-| 256 | 3,185 | 3,003 | 25,724 | 9,957 |
+| 16 | | | 6,035 | 5,415 |
+| 32 | 1,080 | 1,152 | | |
+| 64 | 1,835 | 2,087 | 15,797 | 3,399 |
+| 128 | 2,755 | 3,312 | 20,462 | |
+| 256 | 3,180 | 3,003 | 24,910 | 9,957 |
 
 A 7B model's matrices are large enough that how `tinyllm_linear` is used decides its speed from
 33 requests up, and three changes there took 64, 128 and 256 requests from 1,350, 2,140 and 2,500
@@ -875,6 +875,33 @@ come out a quarter too fast. Measured sustained with random data (`harness linea
 matmul (cuBLAS) takes 0.88 ms for that last product, so `tinyllm_linear` is still 1.2x behind
 it there, and 1.15-1.35x at 128 rows; that is what is left of the gap to SGLang at 64 and 128
 requests. Wider K steps, more stages, and 256-row or 256-column blocks were no faster.
+
+On the same card, long prompts on Qwen3-0.6B with nothing cached
+([`scripts/long_prompt.py`](scripts/long_prompt.py)): time to the first token, then the speed of
+the 64 tokens after it, one request at a time.
+
+| Prompt | tinyllm: first token | SGLang: first token | tinyllm: decoding | SGLang: decoding |
+|---|---|---|---|---|
+| 48 tokens | 11 ms | 17 ms | 359 tok/s | 410 tok/s |
+| 790 tokens | 28 ms | 23 ms | 307 tok/s | 378 tok/s |
+| 3,100 tokens | 95 ms | 65 ms | 274 tok/s | 325 tok/s |
+| 12,300 tokens | 0.56 s | 0.38 s | 185 tok/s | 205 tok/s |
+| 23,100 tokens | 1.57 s | 1.00 s | 131 tok/s | 144 tok/s |
+
+Timed token by token like this, one stream is 1.1-1.2x behind SGLang here (whole requests, as in
+the table above, come out level because tinyllm starts sooner). Decoding was 314, 268, 210, 172
+and 125 tok/s before three changes:
+
+- **Keys and values stored by 256 threads a row**, not one warp: that kernel took 15 of a
+  layer's 90 microseconds for one request.
+- **An attention grid sized to the step's rows**: for one row, starting the full grid's
+  thousands of idle blocks took longer than the attention.
+- **Attention chunks of 1,024 tokens** (they were 2,048): a block reads one chunk, so one row's
+  keys are read by twice the blocks. With 512, prompts past 10,000 tokens were 15-25% slower.
+
+What's left for one stream is the dozen small kernels between a layer's matmuls (about 0.6 of
+2.8 ms a token), and for prompts `tinyllm_linear`'s gap to cuBLAS; the attention kernel itself
+runs a 12,300-token prompt at about 73 TFLOPS, near what this card sustains.
 
 These requests set only a temperature. SmolLM2 has no sampling defaults of its own, so its tokens
 are drawn on the GPU. Qwen2.5's generation config adds top-k, top-p and a repetition penalty, so
@@ -1051,7 +1078,7 @@ speed is level on those models; what's missing is breadth.
 Biggest gaps first, the plan is: the experts' matmul for DeepSeek and other mixtures of experts
 (DeepSeek-V2-Lite 1.2x behind SGLang at one request and 1.4x at 256 on an H100, 1.6-2x decoding
 after a long prompt), dense models' throughput at
-256 requests (1.3x behind on Qwen2.5-0.5B on an H100) and a 7B model's at 32 to 128 (1.1-1.2x behind on a 24 GB card), the rest of the attention gap on long prompts, checking
+256 requests (1.3x behind on Qwen2.5-0.5B on an H100) and a 7B model's at 32 to 128 (1.1-1.2x behind on a 24 GB card), one stream's small kernels and `tinyllm_linear`'s gap to cuBLAS (decoding and long prompts 1.1-1.5x behind on Qwen3-0.6B), checking
 EAGLE trees' tokens once each, DeepSeek's multi-token prediction, then GPT-OSS on the Apple GPU.
 
 Other limitations: only BPE tokenizers are supported (not SentencePiece Unigram or WordPiece,
