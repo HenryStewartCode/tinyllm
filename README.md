@@ -276,6 +276,26 @@ come out in a different order, so long 16-bit replies can drift apart (half of 3
 replies differed); on the same GPUs they're always the same. It also runs models too large for
 one GPU.
 
+`--ep-size N` splits a mixture of experts' experts across N GPUs instead (expert parallelism):
+each GPU holds a run of every layer's experts and a full copy of everything else, multiplies only
+its own experts' pairs, and the sum over a row's experts passes down the line of GPUs in the
+order one GPU adds it. So replies are the same as one GPU's, bit for bit (checked on Granite MoE
+and DeepSeek-V2-Lite: every logit of four prompts, and 8 seeded replies alone and batched). It
+can't be combined with `--tp-size` yet, and GPT-OSS's experts can't be split.
+
+DeepSeek-V2-Lite on two A100 SXM 80 GB with NVLink, 128-token replies:
+
+| | 1 GPU | 2 GPUs (`--ep-size 2`) |
+|---|---|---|
+| One request | 141 tok/s | 118 tok/s |
+| 64 at once | 2,166 tok/s | 2,621 tok/s |
+| 256 at once | 4,883 tok/s | 5,416 tok/s |
+
+Attention still runs in full on every GPU, so the gain is small, and one request is slower for
+the hand-off each layer. Both switches check at load that the GPUs really can write each other's
+memory: on some rented pairs without NVLink (two A40s, two L4s) the driver says they can and the
+writes are lost.
+
 ### Reasoning models
 
 Models such as Qwen3, SmolLM3 and DeepSeek-R1 think between `<think>` and `</think>` before they
@@ -992,7 +1012,7 @@ speed is level on those models; what's missing is breadth.
 | Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data. **No URL fetching, no video, no other vision models** |
 | Reward models | yes | **no** |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
-| One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism across the GPUs of one machine, for dense models (see [Several GPUs](#several-gpus)). **No pipeline or expert parallelism, no multi-node, no quantized or MoE models split yet** |
+| One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |
 | The SGL frontend language (`gen`, `select`, `fork`) | yes | **no** |
 
 Biggest gaps first, the plan is: the experts' matmul for DeepSeek and other mixtures of experts
