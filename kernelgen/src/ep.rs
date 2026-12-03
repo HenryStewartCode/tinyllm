@@ -17,7 +17,7 @@
 //! * [`push`]: copy the sums into other GPUs' memory.
 //! * [`signal`]: count the layer and tell those GPUs.
 //! * [`add`]: wait for the last GPU's total and add it to `x`.
-use cute::prelude::*;
+use cute_rs::prelude::*;
 
 /// Threads per block of [`combine`], and of [`push`].
 pub const THREADS: usize = 256;

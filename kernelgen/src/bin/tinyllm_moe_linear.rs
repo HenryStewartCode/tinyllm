@@ -44,7 +44,7 @@
 //!
 //! Run with `cargo run --release --bin tinyllm_moe_linear [PTX_PATH]` in `kernelgen/`;
 //! with a path, the kernel's PTX for SM80 is written there.
-use cute::prelude::*;
+use cute_rs::prelude::*;
 
 pub const BM: usize = 128;
 pub const BN: usize = 64;

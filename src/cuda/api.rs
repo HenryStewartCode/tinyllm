@@ -157,6 +157,8 @@ pub struct Gpu {
     stream: Handle,
     device: c_int,
     multiprocessors: usize,
+    /// Working space kernels share, and how many floats it has room for: see `shared_scratch`.
+    shared: std::cell::Cell<(Pointer, usize)>,
     /// A GPU context can only be used from one thread at a time.
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
@@ -193,6 +195,7 @@ impl Gpu {
             stream: std::ptr::null_mut(),
             device: 0,
             multiprocessors: 1,
+            shared: std::cell::Cell::new((Pointer::NULL, 0)),
             _not_sync: PhantomData,
         };
         // SAFETY: each call follows its documented contract, with pointers to live variables.
@@ -337,6 +340,19 @@ impl Gpu {
         self.check(unsafe { (self.driver.cuMemAlloc_v2)(&mut pointer, bytes) })
             .with_context(|| format!("couldn't allocate {} MiB of GPU memory", bytes >> 20))?;
         Ok(Pointer(pointer))
+    }
+
+    /// Working space for `elements` floats that every caller shares: for kernels that fill it
+    /// and read it back before any other runs. A larger request gets new memory and leaves the
+    /// old in place, as earlier callers still hold its address.
+    pub fn shared_scratch(&self, elements: usize) -> Result<Pointer> {
+        let (pointer, room) = self.shared.get();
+        if elements <= room {
+            return Ok(pointer);
+        }
+        let pointer = self.alloc(elements)?;
+        self.shared.set((pointer, elements));
+        Ok(pointer)
     }
 
     pub fn free(&self, pointer: Pointer) -> Result<()> {

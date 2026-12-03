@@ -876,6 +876,19 @@ matmul (cuBLAS) takes 0.88 ms for that last product, so `tinyllm_linear` is stil
 it there, and 1.15-1.35x at 128 rows; that is what is left of the gap to SGLang at 64 and 128
 requests. Wider K steps, more stages, and 256-row or 256-column blocks were no faster.
 
+A later change, for long narrow matrices at 33 to 128 rows (`down_proj` here): **split kernels**
+(`tinyllm_linear_split`, `tinyllm_linear_split_64`). The sums are added up in 8 ranges of the
+inner dimension whichever kernel runs, so each range can have a block of its own: 8 times the
+blocks for a matrix with few outputs, and one running sum per output in a thread's registers
+where the others keep two, so 4 warps cover 128 x 128 outputs. Each block writes its range's sums
+to working space the matrices share, and `tinyllm_linear_join` adds them up in the same order,
+so the bits are the same. They are used where the sums written are a small part of the weights
+read (`batch * 128 <= columns`; `TINYLLM_LINEAR_SPLIT=0` turns them off). On a second card of the
+same model, with and without: 1,407 to 1,436 tok/s at 48 requests, 1,792 to 1,826 at 64, 2,157
+to 2,274 at 96 and 2,692 to 2,786 at 128 (that card ran everything about 2% slower than the
+table's). Keeping the running total in the output instead, to free registers on every matrix,
+was 2.5x slower: the output is rewritten 8 times.
+
 On the same card, long prompts on Qwen3-0.6B with nothing cached
 ([`scripts/long_prompt.py`](scripts/long_prompt.py)): time to the first token, then the speed of
 the 64 tokens after it, one request at a time.

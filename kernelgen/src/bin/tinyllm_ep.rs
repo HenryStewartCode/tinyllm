@@ -3,7 +3,7 @@
 //! line `// tinyllm module NAME`.
 //!
 //! `cargo run --release --bin tinyllm_ep -- ../src/cuda/ep.ptx` (in `kernelgen/`)
-use cute::prelude::*;
+use cute_rs::prelude::*;
 use kernelgen::ep::{self, Place, THREADS};
 
 fn u32s(values: &[u32]) -> KernelArg {

@@ -23,7 +23,7 @@
 //! The parameters are the prefill kernel's ([`prefill::p`]), then `num_ctas`. Launch with a
 //! grid of `(any, num_kv_heads)` blocks of [`TileConfig::block`] threads and
 //! [`TileConfig::smem_bytes`]-equivalent shared memory (static here).
-use cute::prelude::*;
+use cute_rs::prelude::*;
 
 use flashinfer::decode::{KvDtype, Variant};
 use flashinfer::prefill::{self, CtaCoords, KernelSpec, KvLayout, KvVector, Params, TileConfig};

@@ -33,7 +33,7 @@
 //! Run with `cargo run --release --bin tinyllm_linear [PTX_PATH...]` in
 //! `kernelgen/`: the PTX for SM80 of each variant (see `VARIANTS`) is written to
 //! the paths given.
-use cute::prelude::*;
+use cute_rs::prelude::*;
 
 pub const BM: usize = 128;
 pub const BN: usize = 64;
@@ -61,7 +61,7 @@ pub fn build() -> Kernel {
 /// for steps with fewer rows or narrower matrices. The tile shape doesn't change the order a
 /// result is added up in, so every variant gives the same bits.
 pub fn build_tiles(name: &str, bm: usize, bn: usize) -> Kernel {
-    build_shape(name, bm, bn, BK, STAGES, (2, 2))
+    build_shape(name, bm, bn, BK, STAGES, (2, 2), false)
 }
 
 /// [`build_tiles`] with `bk` columns of K a step, `stages` steps in shared memory and a block of
@@ -73,6 +73,7 @@ pub fn build_shape(
     bk: usize,
     stages: usize,
     warps: (usize, usize),
+    split: bool,
 ) -> Kernel {
     let threads = 32 * warps.0 * warps.1;
     Kernel::builder(name)
@@ -89,6 +90,19 @@ pub fn build_shape(
             let accumulate = param_scalar::<i32>("accumulate");
             let has_bias = param_scalar::<i32>("has_bias");
 
+            let k_tiles = k / bk as i32;
+            let ranges = (k_tiles + range_tiles - 1) / range_tiles;
+            let bid = block_idx();
+            // Split: `blockIdx.y` counts (column of blocks, range), and `accumulate` is the
+            // number of floats between one range's sums and the next's in `out`.
+            let (column, own_range) = match split {
+                true => (bid.y / ranges, bid.y % ranges),
+                false => (bid.y, Int32::from(0)),
+            };
+            let out = match split {
+                true => out.offset(own_range * accumulate),
+                false => out,
+            };
             let a = tiled(&x, k);
             let b = tiled(&w, k);
             let c = make_tensor(&out, Layout::with_strides((BOUND, BOUND), (m, 1)));
@@ -97,14 +111,12 @@ pub fn build_shape(
             let ids = make_identity_tensor((BOUND, BOUND));
 
             let tid = thread_idx().x;
-            let bid = block_idx();
-            let cta = (bid.x, bid.y, ..);
+            let cta = (bid.x, column, ..);
             let g_a = local_tile_proj(&a, (bm, bn, bk), cta, &[true, false, true]);
             let g_b = local_tile_proj(&b, (bm, bn, bk), cta, &[false, true, true]);
             let g_c = local_tile_proj(&c, (bm, bn, bk), cta, &[true, true, false]);
             let g_bias = local_tile_proj(&bias, (bm, bn, bk), cta, &[true, true, false]);
             let g_ids = local_tile_proj(&ids, (bm, bn, bk), cta, &[true, true, false]);
-            let k_tiles = k / bk as i32;
 
             let atom = Layout::row_major((8, 32));
             let sw = make_swizzle(2, 3, 3);
@@ -146,8 +158,6 @@ pub fn build_shape(
             let t_ids = thr_mma.partition_c(&g_ids);
             // `acc` holds the current range's sum, `total` the earlier ranges'.
             let acc = thr_mma.partition_fragment_c::<f32, _>(&g_c);
-            let total = thr_mma.partition_fragment_c::<f32, _>(&g_c);
-            total.fill(0.0);
 
             let s2r_a = make_tiled_copy_a(
                 &make_copy_atom::<BF16>(CopyOp::LdMatrix {
@@ -171,35 +181,45 @@ pub fn build_shape(
             let r_b_view = thr_s2r_b.retile_d(&r_b);
             let k_blocks = r_a.shape().mode(2).size();
 
+            // The K tiles this block reads: all of them, or its own range's.
+            let start = own_range * range_tiles;
+            let stop = match split {
+                true => {
+                    let stop = start + range_tiles;
+                    select(stop.lt(k_tiles), stop, k_tiles)
+                }
+                false => k_tiles,
+            };
             for s in 0..stages - 1 {
-                if_(Int32::from(s).lt(k_tiles), || {
+                let tile = start + s as i32;
+                if_(tile.lt(stop), || {
+                    let stage = tile % stages as i32;
                     copy(
                         &g2s,
-                        &t_a_g.slice((.., .., .., s)),
-                        &t_a_s.slice((.., .., .., s)),
+                        &t_a_g.slice((.., .., .., tile)),
+                        &t_a_s.slice((.., .., .., stage)),
                     );
                     copy(
                         &g2s,
-                        &t_b_g.slice((.., .., .., s)),
-                        &t_b_s.slice((.., .., .., s)),
+                        &t_b_g.slice((.., .., .., tile)),
+                        &t_b_s.slice((.., .., .., stage)),
                     );
                 });
                 cp_async_commit_group();
             }
 
             // A range at a time: its sum from zero, then added to the total.
-            let ranges = (k_tiles + range_tiles - 1) / range_tiles;
-            let total = for_range_carry(0, ranges, 1, total, |range, total| {
+            let run_range = |range: Int32| {
                 let first = range * range_tiles;
                 let end = first + range_tiles;
                 let end = select(end.lt(k_tiles), end, k_tiles);
                 acc.fill(0.0);
-                let acc = for_range_carry(first, end, 1, acc.clone(), |k_tile, acc| {
+                for_range_carry(first, end, 1, acc.clone(), |k_tile, acc| {
                     cp_async_wait_group((stages - 2) as u32);
                     sync_threads();
 
                     let next = k_tile + (stages - 1) as i32;
-                    if_(next.lt(k_tiles), || {
+                    if_(next.lt(stop), || {
                         let stage = next % stages as i32;
                         copy(
                             &g2s,
@@ -235,7 +255,23 @@ pub fn build_shape(
                         );
                     }
                     acc
-                });
+                })
+            };
+            if split {
+                // One range's sums, for `tinyllm_linear_join` to add up: a thread keeps one sum
+                // per output, not two, and a matrix gives `ranges` times the blocks.
+                let acc = run_range(own_range);
+                for i in 0..acc.size() {
+                    if_(elem_less(t_ids.coord(i), (rows, m)), || {
+                        t_c_g.store(i, acc.load(i))
+                    });
+                }
+                return;
+            }
+            let total = thr_mma.partition_fragment_c::<f32, _>(&g_c);
+            total.fill(0.0);
+            let total = for_range_carry(0, ranges, 1, total, |range, total| {
+                let acc = run_range(range);
                 for i in 0..acc.size() {
                     total.store(i, total.load(i) + acc.load(i));
                 }
@@ -356,14 +392,161 @@ fn check(
     );
 }
 
+/// Simulate a split kernel and check its ranges' sums, added up, against a CPU product.
+fn check_split(
+    kernel: &Kernel,
+    (bm, bn, threads): (usize, usize, usize),
+    rows: usize,
+    m: usize,
+    k: usize,
+    range_tiles: usize,
+) {
+    let padded = rows.next_multiple_of(bm);
+    let ranges = (k / BK).div_ceil(range_tiles);
+    let (x, w) = (small_integers(rows * k, 1), small_integers(m * k, 2));
+    let mut args = vec![
+        bf16_arg(&to_tiles(&w, m, m, k)),
+        bf16_arg(&to_tiles(&x, rows, padded, k)),
+        KernelArg::f32(vec![f32::NAN; ranges * padded * m]),
+        KernelArg::f32(vec![0.0; m]),
+        KernelArg::ScalarI32(m as i32),
+        KernelArg::ScalarI32(k as i32),
+        KernelArg::ScalarI32(rows as i32),
+        KernelArg::ScalarI32(range_tiles as i32),
+        KernelArg::ScalarI32((padded * m) as i32),
+        KernelArg::ScalarI32(0),
+    ];
+    let launch = LaunchConfig::new(
+        [padded.div_ceil(bm) as u32, (m / bn * ranges) as u32, 1],
+        [threads as u32, 1, 1],
+    );
+    kernel
+        .simulate(launch, &mut args)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let parts = args[2].as_f32();
+    for r in 0..rows {
+        for j in 0..m {
+            let expected: f32 = (0..k).map(|l| x[r * k + l] * w[j * k + l]).sum();
+            let got: f32 = (0..ranges).map(|g| parts[(g * padded + r) * m + j]).sum();
+            assert_eq!(got, expected, "split out[{r},{j}] of {rows}x{m}x{k}");
+        }
+    }
+    println!("{bm}x{bn} blocks, {rows}x{m}x{k} split in {ranges} ranges: correct");
+}
+
+/// Threads per block of [`build_join`], one per output.
+const JOIN_THREADS: usize = 256;
+
+/// After a split kernel: `out[i] = (out[i] if accumulate) + (0 + parts[0][i] + parts[1][i] + ...)
+/// + bias[i % m]` for `i < count`, range `g`'s sums `plane` floats after range `g - 1`'s. The
+/// additions the other kernels make, in their order.
+pub fn build_join() -> Kernel {
+    Kernel::builder("tinyllm_linear_join")
+        .block_dim([JOIN_THREADS as u32, 1, 1])
+        .build(|| {
+            let parts = param_ptr::<f32>("parts");
+            let out = param_ptr::<f32>("out");
+            let bias = param_ptr::<f32>("bias");
+            let m = param_scalar::<i32>("m");
+            let count = param_scalar::<i32>("count");
+            let plane = param_scalar::<i32>("plane");
+            let ranges = param_scalar::<i32>("ranges");
+            let accumulate = param_scalar::<i32>("accumulate");
+            let has_bias = param_scalar::<i32>("has_bias");
+            let i = block_idx().x * JOIN_THREADS as i32 + thread_idx().x;
+            if_(i.lt(count), || {
+                let zero = Float32::from(0.0f32);
+                let total = for_range_carry(0, ranges, 1, zero, |g, total: Float32| {
+                    total + parts.load_at(g * plane + i)
+                });
+                let total = if_else_yield(accumulate.ne(0), || out.load_at(i) + total, || total);
+                let total = if_else_yield(has_bias.ne(0), || total + bias.load_at(i % m), || total);
+                out.store_at(i, total);
+            });
+        })
+}
+
+/// A split kernel and [`build_join`] together against a CPU product.
+fn check_join(
+    kernel: &Kernel,
+    (bm, bn, threads): (usize, usize, usize),
+    (rows, m, k): (usize, usize, usize),
+    range_tiles: usize,
+    accumulate: bool,
+    bias: bool,
+) {
+    let padded = rows.next_multiple_of(bm);
+    let ranges = (k / BK).div_ceil(range_tiles);
+    let (x, w) = (small_integers(rows * k, 1), small_integers(m * k, 2));
+    let old = small_integers(rows * m, 3);
+    let b = small_integers(m, 4);
+    let mut args = vec![
+        bf16_arg(&to_tiles(&w, m, m, k)),
+        bf16_arg(&to_tiles(&x, rows, padded, k)),
+        KernelArg::f32(vec![f32::NAN; ranges * padded * m]),
+        KernelArg::f32(vec![0.0; m]),
+        KernelArg::ScalarI32(m as i32),
+        KernelArg::ScalarI32(k as i32),
+        KernelArg::ScalarI32(rows as i32),
+        KernelArg::ScalarI32(range_tiles as i32),
+        KernelArg::ScalarI32((padded * m) as i32),
+        KernelArg::ScalarI32(0),
+    ];
+    let launch = LaunchConfig::new(
+        [padded.div_ceil(bm) as u32, (m / bn * ranges) as u32, 1],
+        [threads as u32, 1, 1],
+    );
+    kernel
+        .simulate(launch, &mut args)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut args = vec![
+        KernelArg::f32(args[2].as_f32().to_vec()),
+        KernelArg::f32(old.clone()),
+        KernelArg::f32(b.clone()),
+        KernelArg::ScalarI32(m as i32),
+        KernelArg::ScalarI32((rows * m) as i32),
+        KernelArg::ScalarI32((padded * m) as i32),
+        KernelArg::ScalarI32(ranges as i32),
+        KernelArg::ScalarI32(accumulate as i32),
+        KernelArg::ScalarI32(bias as i32),
+    ];
+    let launch = LaunchConfig::new(
+        [(rows * m).div_ceil(JOIN_THREADS) as u32, 1, 1],
+        [JOIN_THREADS as u32, 1, 1],
+    );
+    build_join()
+        .simulate(launch, &mut args)
+        .unwrap_or_else(|e| panic!("join: {e}"));
+    let out = args[1].as_f32();
+    for r in 0..rows {
+        for j in 0..m {
+            let mut expected: f32 = (0..k).map(|l| x[r * k + l] * w[j * k + l]).sum();
+            if accumulate {
+                expected += old[r * m + j];
+            }
+            if bias {
+                expected += b[j];
+            }
+            assert_eq!(out[r * m + j], expected, "joined out[{r},{j}]");
+        }
+    }
+    println!(
+        "{bm}x{bn} blocks, {rows}x{m}x{k} split in {ranges} ranges and joined, accumulate {accumulate}, bias {bias}: correct"
+    );
+}
+
 /// The variants, in the order their PTX paths are given: `tinyllm_linear` (128 x 64 blocks),
-/// `tinyllm_linear_64` (64 x 64), `tinyllm_linear_64x32` (64 x 32) and `tinyllm_linear_128`
-/// (128 x 128, with 8 warps where the others have 4).
-const VARIANTS: [(&str, usize, usize, (usize, usize)); 4] = [
-    ("tinyllm_linear", BM, BN, (2, 2)),
-    ("tinyllm_linear_64", 64, 64, (2, 2)),
-    ("tinyllm_linear_64x32", 64, 32, (2, 2)),
-    ("tinyllm_linear_128", 128, 128, (2, 4)),
+/// `tinyllm_linear_64` (64 x 64), `tinyllm_linear_64x32` (64 x 32), `tinyllm_linear_128`
+/// (128 x 128, with 8 warps where the others have 4), and the split kernels
+/// `tinyllm_linear_split` (128 x 128) and `tinyllm_linear_split_64` (64 x 128), whose blocks each
+/// add up one range of K. A seventh path is for `tinyllm_linear_join`.
+const VARIANTS: [(&str, usize, usize, (usize, usize), bool); 6] = [
+    ("tinyllm_linear", BM, BN, (2, 2), false),
+    ("tinyllm_linear_64", 64, 64, (2, 2), false),
+    ("tinyllm_linear_64x32", 64, 32, (2, 2), false),
+    ("tinyllm_linear_128", 128, 128, (2, 4), false),
+    ("tinyllm_linear_split", 128, 128, (2, 2), true),
+    ("tinyllm_linear_split_64", 64, 128, (2, 2), true),
 ];
 
 fn main() {
@@ -371,37 +554,49 @@ fn main() {
     // `--try NAME BM BN BK STAGES WARPS_M WARPS_N PATH`: one shape to time, unchecked.
     if paths.first().is_some_and(|a| a == "--try") {
         let n = |i: usize| paths[i].parse::<usize>().unwrap();
-        let kernel = build_shape(&paths[1], n(2), n(3), n(4), n(5), (n(6), n(7)));
-        check(
-            &kernel,
-            (n(2), n(3), 32 * n(6) * n(7)),
-            2 * n(2),
-            2 * n(3),
-            4 * n(4),
-            3,
-            true,
-            true,
-        );
+        let split = paths.get(9).is_some_and(|a| a == "split");
+        let kernel = build_shape(&paths[1], n(2), n(3), n(4), n(5), (n(6), n(7)), split);
+        let shape = (n(2), n(3), 32 * n(6) * n(7));
+        match split {
+            true => check_split(&kernel, shape, 2 * n(2) - 5, 2 * n(3), 5 * n(4), 2),
+            false => check(
+                &kernel,
+                shape,
+                2 * n(2) - 5,
+                2 * n(3),
+                4 * n(4),
+                3,
+                true,
+                true,
+            ),
+        }
         let tc = Toolchain::discover().expect("mlir-opt is needed for PTX (set CUTE_MLIR_OPT)");
         let ptx = kernel.compile_ptx(&tc, Arch::Sm80).unwrap();
         std::fs::write(&paths[8], &ptx).expect("write the PTX");
         return;
     }
-    for (i, &(name, bm, bn, warps)) in VARIANTS.iter().enumerate() {
-        let kernel = build_shape(name, bm, bn, BK, STAGES, warps);
+    for (i, &(name, bm, bn, warps, split)) in VARIANTS.iter().enumerate() {
+        let kernel = build_shape(name, bm, bn, BK, STAGES, warps, split);
         let threads = 32 * warps.0 * warps.1;
-        check(
-            &kernel,
-            (bm, bn, threads),
-            128,
-            bn.max(64),
-            64,
-            1,
-            false,
-            false,
-        );
-        check(&kernel, (bm, bn, threads), 100, 128, 96, 2, true, true);
-        check(&kernel, (bm, bn, threads), 200, 128, 160, 3, false, true);
+        if split {
+            let shape = (bm, bn, threads);
+            check_split(&kernel, shape, 2 * bm - 5, 256, 160, 2);
+            check_join(&kernel, shape, (bm + 9, 128, 256), 1, false, false);
+            check_join(&kernel, shape, (bm - 30, 256, 224), 1, true, true);
+        } else {
+            check(
+                &kernel,
+                (bm, bn, threads),
+                128,
+                bn.max(64),
+                64,
+                1,
+                false,
+                false,
+            );
+            check(&kernel, (bm, bn, threads), 100, 128, 96, 2, true, true);
+            check(&kernel, (bm, bn, threads), 200, 128, 160, 3, false, true);
+        }
         if let Some(path) = paths.get(i) {
             let tc = Toolchain::discover().expect("mlir-opt is needed for PTX (set CUTE_MLIR_OPT)");
             let ptx = kernel
@@ -410,5 +605,13 @@ fn main() {
             std::fs::write(path, &ptx).expect("write the PTX");
             println!("wrote {} lines of PTX to {path}", ptx.lines().count());
         }
+    }
+    if let Some(path) = paths.get(VARIANTS.len()) {
+        let tc = Toolchain::discover().expect("mlir-opt is needed for PTX (set CUTE_MLIR_OPT)");
+        let ptx = build_join()
+            .compile_ptx(&tc, Arch::Sm80)
+            .unwrap_or_else(|e| panic!("PTX compilation failed: {e}"));
+        std::fs::write(path, &ptx).expect("write the PTX");
+        println!("wrote {} lines of PTX to {path}", ptx.lines().count());
     }
 }

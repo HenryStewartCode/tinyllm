@@ -8,7 +8,7 @@
 //! takes any grid of `(1, clusters)` blocks (with `work_indptr` that long), and can be
 //! recorded in a CUDA graph. The parameters are [`mla::p`]'s; `merge`, `o`, `lse` and
 //! `barrier` are not read or written.
-use cute::prelude::*;
+use cute_rs::prelude::*;
 use flashinfer::mla::{self, KernelSpec, SmemConfig};
 
 /// Tokens per page of tinyllm's cache.

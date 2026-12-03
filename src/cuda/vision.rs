@@ -205,6 +205,7 @@ impl Loader<'_> {
             cols: padded_cols,
             bias,
             scratch: Pointer::NULL,
+            parts: Pointer::NULL,
             scales: Pointer::NULL,
             fp8: false,
             zeros: Pointer::NULL,

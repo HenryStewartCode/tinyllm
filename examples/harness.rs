@@ -966,8 +966,11 @@ fn main() {
                 gpu.write_now(w, &random(m * k, 1)).unwrap();
                 let x = gpu.alloc(512 * k / 2).unwrap();
                 gpu.write_now(x, &random(512 * k, 2)).unwrap();
-                let out = gpu.alloc(512 * m).unwrap();
-                gpu.zero(out, 512 * m).unwrap();
+                // `LINEAR_SPLIT=1`: a kernel that splits K over 8 blocks, each writing its own sums.
+                let split = std::env::var("LINEAR_SPLIT").is_ok();
+                let planes = if split { 8 } else { 1 };
+                let out = gpu.alloc(planes * 512 * m).unwrap();
+                gpu.zero(out, planes * 512 * m).unwrap();
                 for rows in args[8..].iter().map(|a| a.parse::<usize>().unwrap()) {
                     let call = [
                         Arg::Ptr(w),
@@ -978,10 +981,10 @@ fn main() {
                         Arg::Int(k),
                         Arg::Int(rows),
                         Arg::Int(k / bk / 8),
-                        Arg::Int(0),
+                        Arg::Int(if split { 512 * m } else { 0 }),
                         Arg::Int(0),
                     ];
-                    let grid = [rows.div_ceil(bm), m / bn];
+                    let grid = [rows.div_ceil(bm), m / bn * planes];
                     // Long enough for the GPU to settle at its power limit.
                     let warm = Instant::now();
                     while warm.elapsed().as_secs_f64() < 3.0 {

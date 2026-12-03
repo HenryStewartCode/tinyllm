@@ -9,7 +9,7 @@
 //! Each module needs [`SmemConfig::shared_bytes`] of dynamic shared memory.
 //!
 //! `cargo run --release --bin tinyllm_mla -- ../src/cuda/mla.ptx` (in `kernelgen/`)
-use cute::prelude::*;
+use cute_rs::prelude::*;
 use flashinfer::mla::SmemConfig;
 use kernelgen::mla;
 

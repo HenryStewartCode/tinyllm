@@ -3,7 +3,7 @@
 //! after another, each preceded by a line `// tinyllm module NAME`.
 //!
 //! `cargo run --release --bin tinyllm_attention -- ../src/cuda/attention.ptx` (in `kernelgen/`)
-use cute::prelude::*;
+use cute_rs::prelude::*;
 use kernelgen::attention;
 
 fn main() {

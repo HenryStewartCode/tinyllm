@@ -40,7 +40,8 @@ pub const KERNELS_PTX: &str = include_str!("kernels.ptx");
 // `kernelgen/` (its own package, not part of tinyllm's build), from `kernelgen/` with
 // `CUTE_MLIR_OPT` set to an `mlir-opt`:
 //   cargo run --release --bin tinyllm_linear -- ../src/cuda/linear.ptx \
-//       ../src/cuda/linear_64.ptx ../src/cuda/linear_64x32.ptx ../src/cuda/linear_128.ptx
+//       ../src/cuda/linear_64.ptx ../src/cuda/linear_64x32.ptx ../src/cuda/linear_128.ptx \
+//       ../src/cuda/linear_split.ptx ../src/cuda/linear_split_64.ptx ../src/cuda/linear_join.ptx
 //   cargo run --release --bin tinyllm_linear_q4 -- ../src/cuda/linear_q4.ptx
 //   cargo run --release --bin tinyllm_attention -- ../src/cuda/attention.ptx
 //   cargo run --release --bin tinyllm_mla -- ../src/cuda/mla.ptx
@@ -57,6 +58,12 @@ pub const LINEAR_64X32_PTX: &str = include_str!("linear_64x32.ptx");
 /// The same with blocks of 128 x 128 outputs and 8 warps (its fourth path), for the widest steps:
 /// it reads a step's rows from memory half as often for the same work.
 pub const LINEAR_128_PTX: &str = include_str!("linear_128.ptx");
+/// The split kernels (its fifth and sixth paths; blocks of 128 x 128 and 64 x 128 outputs): each
+/// block adds up one of the 8 ranges of the inner dimension, so a matrix gives 8 times the
+/// blocks, and `tinyllm_linear_join` (its seventh) adds the ranges' sums up in the same order.
+pub const LINEAR_SPLIT_PTX: &str = include_str!("linear_split.ptx");
+pub const LINEAR_SPLIT_64_PTX: &str = include_str!("linear_split_64.ptx");
+pub const LINEAR_JOIN_PTX: &str = include_str!("linear_join.ptx");
 pub const LINEAR_Q4_PTX: &str = include_str!("linear_q4.ptx");
 /// cute-flashinfer's attention for tinyllm, one module per head size and GQA group
 /// (`kernelgen`'s `tinyllm_attention`), each after a line `// tinyllm module NAME`.
@@ -239,6 +246,9 @@ struct Matrix {
     bias: Pointer,
     /// Working space for 16-bit multiplication, when `rows` isn't a multiple of 16.
     scratch: Pointer,
+    /// The GPU's shared working space, when the split kernels may multiply by this matrix
+    /// (`split_rows`): room for 8 ranges' sums for each output. Null otherwise.
+    parts: Pointer,
     /// For 8-bit weights, the scale of each group of 128 in each row: weight = byte * scale.
     /// Null otherwise.
     scales: Pointer,
@@ -414,6 +424,9 @@ struct Kernels {
     linear: Kernel,
     linear_64: Kernel,
     linear_128: Kernel,
+    linear_split: Kernel,
+    linear_split_64: Kernel,
+    linear_join: Kernel,
     linear_64x32: Kernel,
     linear_q4: Kernel,
     queries_bf16: Kernel,
@@ -502,6 +515,13 @@ impl Kernels {
             linear: gpu.kernel(&gpu.load_kernels(LINEAR_PTX)?, "tinyllm_linear")?,
             linear_64: gpu.kernel(&gpu.load_kernels(LINEAR_64_PTX)?, "tinyllm_linear_64")?,
             linear_128: gpu.kernel(&gpu.load_kernels(LINEAR_128_PTX)?, "tinyllm_linear_128")?,
+            linear_split: gpu
+                .kernel(&gpu.load_kernels(LINEAR_SPLIT_PTX)?, "tinyllm_linear_split")?,
+            linear_split_64: gpu.kernel(
+                &gpu.load_kernels(LINEAR_SPLIT_64_PTX)?,
+                "tinyllm_linear_split_64",
+            )?,
+            linear_join: gpu.kernel(&gpu.load_kernels(LINEAR_JOIN_PTX)?, "tinyllm_linear_join")?,
             linear_64x32: gpu
                 .kernel(&gpu.load_kernels(LINEAR_64X32_PTX)?, "tinyllm_linear_64x32")?,
             linear_q4: gpu.kernel(&gpu.load_kernels(LINEAR_Q4_PTX)?, "tinyllm_linear_q4")?,
@@ -3552,6 +3572,30 @@ fn linear_blocks_per_sm() -> f64 {
     })
 }
 
+/// Blocks of the split kernels are `SPLIT_ROWS` or half as many rows by `SPLIT_COLUMNS` outputs.
+const SPLIT_ROWS: usize = 128;
+const SPLIT_COLUMNS: usize = 128;
+
+/// The most rows a step may have for the split kernels to multiply it by a `[rows, cols]`
+/// matrix: 0 if they never do. They suit long, narrow matrices and steps of up to 128 rows:
+/// the 8 ranges' sums they write and read back are `16 * batch / cols` of the weights' bytes,
+/// and with few outputs the other kernels have too few blocks to fill the GPU. On an RTX PRO
+/// 4000 Blackwell, Qwen2.5-7B: 2,157 -> 2,274 tok/s at 96 requests, 2,692 -> 2,786 at 128.
+/// `TINYLLM_LINEAR_SPLIT` is the `cols / batch` they need (0 for never).
+fn split_rows(rows: usize, cols: usize) -> usize {
+    static RATIO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ratio = *RATIO.get_or_init(|| {
+        std::env::var("TINYLLM_LINEAR_SPLIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128)
+    });
+    match ratio > 0 && rows.is_multiple_of(SPLIT_COLUMNS) && cols.is_multiple_of(2 * TILE) {
+        true => (cols / ratio).min(SPLIT_ROWS),
+        false => 0,
+    }
+}
+
 /// The fewest rows a step needs for `tinyllm_linear` (`TINYLLM_LINEAR_MIN` to try others).
 fn linear_min() -> usize {
     static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3679,6 +3723,51 @@ fn launch_matmul(
         let chunks = w.cols.div_ceil(TILE);
         // The largest blocks that still give the GPU enough of them, for steps past 32 rows.
         let choice = LINEAR_CHOICE.load(std::sync::atomic::Ordering::Relaxed);
+        let forced = choice == 1 && LINEAR_SHAPE.load(std::sync::atomic::Ordering::Relaxed) == 4;
+        let suits = choice == 0 && batch >= linear_min() && batch <= split_rows(w.rows, w.cols);
+        if w.parts != Pointer::NULL && (suits || (forced && split_rows(w.rows, w.cols) > 0)) {
+            // A block for each range of K, then the ranges' sums added up in order.
+            let (kernel, bm) = match batch <= SPLIT_ROWS / 2 {
+                true => (kernels.linear_split_64, SPLIT_ROWS / 2),
+                false => (kernels.linear_split, SPLIT_ROWS),
+            };
+            let range_tiles = split_range(chunks) / 2;
+            let ranges = (chunks / 2).div_ceil(range_tiles);
+            let plane = batch.next_multiple_of(bm) * w.rows;
+            gpu.launch_blocks(
+                kernel,
+                [batch.div_ceil(bm), w.rows / SPLIT_COLUMNS * ranges],
+                128,
+                &[
+                    Arg::Ptr(w.data),
+                    Arg::Ptr(x),
+                    Arg::Ptr(w.parts),
+                    Arg::Ptr(w.bias),
+                    Arg::Int(w.rows),
+                    Arg::Int(w.cols),
+                    Arg::Int(batch),
+                    Arg::Int(range_tiles),
+                    Arg::Int(plane),
+                    Arg::Int(0),
+                ],
+            )?;
+            return gpu.launch_blocks(
+                kernels.linear_join,
+                [(batch * w.rows).div_ceil(ROW_THREADS), 1],
+                ROW_THREADS,
+                &[
+                    Arg::Ptr(w.parts),
+                    Arg::Ptr(out),
+                    Arg::Ptr(w.bias),
+                    Arg::Int(w.rows),
+                    Arg::Int(batch * w.rows),
+                    Arg::Int(plane),
+                    Arg::Int(ranges),
+                    Arg::Int(accumulate as usize),
+                    Arg::Int((w.bias != Pointer::NULL) as usize),
+                ],
+            );
+        }
         let enough = (linear_blocks_per_sm() * gpu.multiprocessors() as f64) as usize;
         let tiles = [
             (kernels.linear_128, 128, 128, 256),
@@ -3884,12 +3973,19 @@ fn upload_plain(
         true => gpu.alloc(tile_scratch_elements(batch_rows, rows))?,
         false => Pointer::NULL,
     };
+    let parts = match split_rows(rows, cols).min(batch_rows) {
+        most if precision == Precision::Bf16 && most >= linear_min() => {
+            gpu.shared_scratch(8 * most.next_multiple_of(SPLIT_ROWS) * rows)?
+        }
+        _ => Pointer::NULL,
+    };
     Ok(Matrix {
         data,
         rows,
         cols,
         bias,
         scratch,
+        parts,
         scales: Pointer::NULL,
         fp8: false,
         zeros: Pointer::NULL,
@@ -4097,6 +4193,7 @@ fn upload_stacked(
             cols,
             bias,
             scratch: Pointer::NULL,
+            parts: Pointer::NULL,
             scales: scales_device,
             fp8: true,
             zeros: Pointer::NULL,
@@ -4156,6 +4253,7 @@ fn upload_stacked(
             cols,
             bias,
             scratch: Pointer::NULL,
+            parts: Pointer::NULL,
             scales: scales_device,
             fp8: false,
             zeros: Pointer::NULL,
@@ -4243,6 +4341,7 @@ fn upload_int4(
         cols,
         bias,
         scratch: Pointer::NULL,
+        parts: Pointer::NULL,
         scales: scales_device,
         fp8: false,
         zeros: zeros_device,
@@ -5207,6 +5306,7 @@ mod tests {
                     cols: n,
                     bias,
                     scratch: Pointer::NULL,
+                    parts: Pointer::NULL,
                     scales: scales_device,
                     fp8: false,
                     zeros: zeros_device,
@@ -5298,6 +5398,7 @@ mod tests {
                     cols: n,
                     bias,
                     scratch: Pointer::NULL,
+                    parts: Pointer::NULL,
                     scales: scales_device,
                     fp8: false,
                     zeros: Pointer::NULL,
@@ -5409,6 +5510,7 @@ mod tests {
                         cols: n,
                         bias,
                         scratch,
+                        parts: Pointer::NULL,
                         scales: Pointer::NULL,
                         fp8: false,
                         zeros: Pointer::NULL,
@@ -5496,10 +5598,16 @@ mod tests {
                     cols: n,
                     bias,
                     scratch: Pointer::NULL,
+                    parts: Pointer::NULL,
                     scales: Pointer::NULL,
                     fp8: false,
                     zeros: Pointer::NULL,
                 };
+                if !quantized && split_rows(m, n) > 0 {
+                    matrix.parts = gpu
+                        .alloc(8 * rows.next_multiple_of(SPLIT_ROWS) * m)
+                        .unwrap();
+                }
                 if quantized {
                     let groups = n / QUANT_GROUP;
                     let values: Vec<u8> =
@@ -5544,8 +5652,8 @@ mod tests {
                 use std::sync::atomic::Ordering::Relaxed;
                 LINEAR_CHOICE.store(1, Relaxed);
                 let large = step(0, rows);
-                // Each of `tinyllm_linear`'s block shapes that fits.
-                for shape in 0..4 {
+                // Each of `tinyllm_linear`'s block shapes that fits, then the split kernels.
+                for shape in 0..5 {
                     LINEAR_SHAPE.store(shape, Relaxed);
                     let forced = step(0, rows);
                     assert!(
