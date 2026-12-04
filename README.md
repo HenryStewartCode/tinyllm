@@ -120,8 +120,8 @@ and the GPU as closely as 16-bit weights do (largest difference 0.3 to 1.9, the 
 agreeing at 95–100% of positions). Batching changes nothing on the GPU.
 `scripts/compare_gptq.py` does the unpacking with numpy alone and compares tinyllm on the
 checkpoint with tinyllm on the unpacked weights: on Qwen2.5-0.5B's 4- and 8-bit GPTQ checkpoints
-the logits are the same numbers on the CPU, and the 8-bit one's on the Apple GPU. The 8-bit
-checkpoint hasn't been run on an NVIDIA GPU or compared with `transformers`.
+the logits are the same numbers on the CPU, and the 8-bit one's on the Apple GPU and on an
+NVIDIA GPU (in 16 bits both ways). The 8-bit checkpoint hasn't been compared with `transformers`.
 
 The compiled kernels are in [`src/cuda/kernels.ptx`](src/cuda/kernels.ptx). To change them, edit
 [`kernels.cu`](src/cuda/kernels.cu) and run [`build_kernels.sh`](src/cuda/build_kernels.sh), which
@@ -937,6 +937,42 @@ and 125 tok/s before three changes:
 - **Attention chunks of 1,024 tokens** (they were 2,048): a block reads one chunk, so one row's
   keys are read by twice the blocks. With 512, prompts past 10,000 tokens were 15-25% slower.
 
+On an RTX PRO 4500 Blackwell (32 GB, 200 W), against SGLang 1.0.0 with the same client (CUDA
+graphs for decoding up to 256 requests made no difference to it), total tokens per second:
+
+| Concurrent requests | Qwen2.5-7B, tinyllm | SGLang | Qwen2.5-0.5B, tinyllm | SGLang |
+|---|---|---|---|---|
+| 1 | 54 | 49 | 526 | 236 |
+| 32 | 1,519 | 1,329 | | |
+| 64 | 2,539 | 2,307 | 20,736 | 3,086 |
+| 128 | 3,966 | 3,283 | | |
+| 256 | 4,513 | 3,921 | 35,077 | 5,603 |
+
+and long prompts on Qwen3-0.6B, one request at a time, where SGLang is ahead:
+
+| Prompt | tinyllm: first token | SGLang: first token | tinyllm: decoding | SGLang: decoding |
+|---|---|---|---|---|
+| 48 tokens | 9 ms | 18 ms | 452 tok/s | 523 tok/s |
+| 479 tokens | 15 ms | 17 ms | 406 tok/s | 493 tok/s |
+| 1,864 tokens | 44 ms | 30 ms | 349 tok/s | 448 tok/s |
+| 7,325 tokens | 0.20 s | 0.12 s | 296 tok/s | 332 tok/s |
+| 13,710 tokens | 0.46 s | 0.30 s | 225 tok/s | 255 tok/s |
+
+What a profile of this card says about those two gaps:
+
+- **One stream.** Of a token's 2.2 ms, 1.6 are the matmuls, which read the weights at 680-820
+  GB/s (the output projection, a sixth of the token, at 820): near what the memory gives. The
+  rest is the layers' small kernels, 1 to 8 microseconds each whatever they do. `rope_store_bf16`
+  now does the head norms' and the queries' work too (the same sums, so the same bits): 444 to
+  452 tok/s.
+- **Prompts.** A 512-row step's matmuls run at 55-82 TFLOPS, and sustained on Qwen2.5-7B's
+  matrices `tinyllm_linear_128` reaches 87-104 where PyTorch's matmul (cuBLAS) reaches 128-147:
+  1.4x behind on a card that isn't held back by its power limit. The two running sums per output
+  aren't the reason: the same kernel with one sum and no ranges reaches 107-115. Keeping the
+  totals in shared memory for 64 x 64 outputs a warp (one block a multiprocessor) reached 89;
+  two stages, 64-column K steps, 256-row blocks and more blocks for narrow matrices changed
+  nothing. The loss is in the loop every variant shares, and is what is left to find.
+
 What's left for one stream is the dozen small kernels between a layer's matmuls (about 0.6 of
 2.8 ms a token), and for prompts `tinyllm_linear`'s gap to cuBLAS; the attention kernel itself
 runs a 12,300-token prompt at about 73 TFLOPS, near what this card sustains.
@@ -994,8 +1030,9 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   card's code with `transformers` gives, to six decimal places.
 - **Classification:** `scripts/classify_test.py` gives SmolLM2-135M a random three-label head;
   the served scores are the head times the `/v1/embeddings` vector (to 6e-7), and the
-  probabilities and labels follow from them. No real reward model has been compared with
-  `transformers` yet.
+  probabilities and labels follow from them, and with `transformers` installed its sequence
+  classifier with the same head agrees to within 6e-3 on an NVIDIA GPU (16-bit weights). No real
+  reward model has been run yet.
 - **DeepSeek:** random-weight V2 (group-limited softmax routing) and V3 (query latent, sigmoid
   routing with a correction, YaRN with `mscale`) models match `transformers` to within 4.8e-7 on
   the CPU, and on the NVIDIA GPU in 16 bits as closely as `transformers`' own 16-bit mode; so do
@@ -1114,7 +1151,7 @@ speed is level on those models; what's missing is breadth.
 | Embedding models | yes | yes, with last-token pooling |
 | Rerank models | yes | yes, rerankers that judge with "yes" and "no" (Qwen3-Reranker); **no** cross-encoders with classification heads (BERT-style) |
 | Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data or fetched by URL (`--fetch-images`). **No video, no other vision models** |
-| Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (not yet compared with `transformers` on a real reward model) |
+| Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head; no real reward model run yet) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |
 | The SGL frontend language (`gen`, `select`, `fork`) | yes | **no** |

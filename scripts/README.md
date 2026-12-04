@@ -35,14 +35,14 @@ laptops slow their GPU as it warms, so timings there are best taken from a cool 
 | `compare_devices.py HARNESS MODEL_DIR [DEVICE [REFERENCE]]` | One backend against another (by default the Apple GPU against the CPU) on a real checkpoint: logits at every position and greedy generations. Needs only `numpy`. |
 | `compare_model.py`, `compare_bf16.py` | Older versions of the same, holding both references on the GPU. |
 | `compare_text.py HARNESS MODEL_DIR` | Tokenizer (ids and decoding of tricky strings) and chat template (text and ids) against `transformers`. |
-| `classify_test.py TINYLLM MODEL_DIR OUT_DIR [PORT]` | `/classify` and `/v1/classify` on a copy of a model given a random classification head: scores against the head times its embeddings, probabilities and labels. Needs only `numpy`. |
+| `classify_test.py TINYLLM MODEL_DIR OUT_DIR [PORT]` | `/classify` and `/v1/classify` on a copy of a model given a random classification head: scores against the head times its embeddings, probabilities and labels; with `transformers` installed, against its sequence classifier too. Needs only `numpy`. |
 | `reasoning_test.py BASE_URL` | A reasoning model through the server: `reasoning_content`, streaming, `enable_thinking`, thinking budgets, structured output and tool calls after the thinking. |
 | `serve_test.py BASE_URL CHECK` | Server behaviour: determinism, structured output, the prefix cache, cancellation. |
 | `tools_test.py`, `tools_forced.py`, `tools_schemas.py`, `tools_diff.py` | Tool calling through the official `openai` client, compared with SGLang. |
 | `client.py BASE_URL/v1` | The `openai` client end to end. |
 | `speculative_test.py PLAIN SPEC [concurrency]` | Speculative decoding changes nothing but speed: the same 20 requests (greedy and sampled, thinking included) to a server without it and one with it give identical replies; also throughput and how many guesses were right. `PLAIN --save FILE` keeps the replies for comparing later, when the two servers don't fit on one GPU. |
 | `harness eagle MODEL HEAD TOKENS...` | An EAGLE-3 head against its model: how often its first guess is the model's own next token over a text (`EAGLE_LAYERS=a,b,c` tries other layers), and a few guesses drafted on from the end. |
-| `harness linear PTX NAME BM BN THREADS BK ROWS...` | One `tinyllm_linear` block shape (`kernelgen`'s `tinyllm_linear --try NAME BM BN BK STAGES WARPS_M WARPS_N PTX`) timed on Qwen2.5-7B's matrix sizes, sustained and with random data. `LINEAR_SPLIT=1` for a split kernel (`--try ... PTX split`). |
+| `harness linear PTX NAME BM BN THREADS BK ROWS...` | One `tinyllm_linear` block shape (`kernelgen`'s `tinyllm_linear --try NAME BM BN BK STAGES WARPS_M WARPS_N PTX`) timed on Qwen2.5-7B's matrix sizes, sustained and with random data. `LINEAR_SPLIT=1` for a split kernel (`--try ... PTX split`), `LINEAR_RANGES=1` for one range, `LINEAR_SMEM=BYTES` for a kernel with more than 48 KB of shared memory (`--try ... PTX shared`, the totals in shared memory). |
 | `load.py BASE_URL MAX_TOKENS CONCURRENCY...` | Throughput at several levels of concurrency. |
 | `ttft.py BASE_URL` | Time to first token for a long shared prompt, cold and cached. |
 | `pressure.py` | Retraction and resumption when the KV cache is too small. |

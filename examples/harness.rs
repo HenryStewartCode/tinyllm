@@ -968,7 +968,9 @@ fn main() {
                 gpu.write_now(x, &random(512 * k, 2)).unwrap();
                 // `LINEAR_SPLIT=1`: a kernel that splits K over 8 blocks, each writing its own sums.
                 let split = std::env::var("LINEAR_SPLIT").is_ok();
-                let planes = if split { 8 } else { 1 };
+                // `LINEAR_RANGES=1`: one range, so a split kernel is a plain GEMM.
+                let ranges = env_usize("LINEAR_RANGES", 8);
+                let planes = if split { ranges } else { 1 };
                 let out = gpu.alloc(planes * 512 * m).unwrap();
                 gpu.zero(out, planes * 512 * m).unwrap();
                 for rows in args[8..].iter().map(|a| a.parse::<usize>().unwrap()) {
@@ -980,22 +982,29 @@ fn main() {
                         Arg::Int(m),
                         Arg::Int(k),
                         Arg::Int(rows),
-                        Arg::Int(k / bk / 8),
+                        Arg::Int(k / bk / ranges),
                         Arg::Int(if split { 512 * m } else { 0 }),
                         Arg::Int(0),
                     ];
                     let grid = [rows.div_ceil(bm), m / bn * planes];
+                    // `LINEAR_SMEM=BYTES`: a kernel whose shared memory is past the static limit.
+                    let smem = env_usize("LINEAR_SMEM", 0);
+                    if smem > 0 {
+                        gpu.allow_shared(kernel, smem).unwrap();
+                    }
                     // Long enough for the GPU to settle at its power limit.
                     let warm = Instant::now();
                     while warm.elapsed().as_secs_f64() < 3.0 {
                         for _ in 0..50 {
-                            gpu.launch_blocks(kernel, grid, threads, &call).unwrap();
+                            gpu.launch_with_shared(kernel, grid, threads, smem, &call)
+                                .unwrap();
                         }
                         gpu.wait().unwrap();
                     }
                     let t0 = Instant::now();
                     for _ in 0..500 {
-                        gpu.launch_blocks(kernel, grid, threads, &call).unwrap();
+                        gpu.launch_with_shared(kernel, grid, threads, smem, &call)
+                            .unwrap();
                     }
                     gpu.wait().unwrap();
                     let dt = t0.elapsed().as_secs_f64() / 500.0;

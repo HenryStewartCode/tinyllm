@@ -60,6 +60,23 @@ try:
         worst = max(worst, np.abs(probs / probs.sum() - np.array(row["probs"])).max())
         assert row["label"] == names[int(scores.argmax())] and row["num_classes"] == 3, row
     assert worst < 1e-4, worst
+    try:
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    except ImportError:
+        torch = None
+    if torch is not None:
+        # With `transformers` here: its sequence classifier with the same head, on the last token.
+        tok = AutoTokenizer.from_pretrained(out)
+        model = AutoModelForSequenceClassification.from_pretrained(out, num_labels=3, dtype=torch.float32).eval()
+        model.config.pad_token_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        largest = 0.0
+        for text, one in zip(texts, native):
+            with torch.no_grad():
+                want = model(**tok(text, return_tensors="pt")).logits[0].numpy()
+            largest = max(largest, np.abs(want - np.array(one["embedding"])).max() / np.abs(want).max())
+        print(f"against transformers: largest relative difference {largest:.1e}")
+        assert largest < 2e-2, largest
     single = post("/classify", {"text": texts[0]})
     assert np.allclose(single["embedding"], native[0]["embedding"], rtol=1e-4, atol=1e-4), single
     print(f"{len(texts)} texts: scores, probabilities and labels agree (largest difference {worst:.1e})")

@@ -61,7 +61,7 @@ pub fn build() -> Kernel {
 /// for steps with fewer rows or narrower matrices. The tile shape doesn't change the order a
 /// result is added up in, so every variant gives the same bits.
 pub fn build_tiles(name: &str, bm: usize, bn: usize) -> Kernel {
-    build_shape(name, bm, bn, BK, STAGES, (2, 2), false)
+    build_shape(name, bm, bn, BK, STAGES, (2, 2), false, false)
 }
 
 /// [`build_tiles`] with `bk` columns of K a step, `stages` steps in shared memory and a block of
@@ -74,6 +74,7 @@ pub fn build_shape(
     stages: usize,
     warps: (usize, usize),
     split: bool,
+    shared_total: bool,
 ) -> Kernel {
     let threads = 32 * warps.0 * warps.1;
     Kernel::builder(name)
@@ -264,6 +265,32 @@ pub fn build_shape(
                 for i in 0..acc.size() {
                     if_(elem_less(t_ids.coord(i), (rows, m)), || {
                         t_c_g.store(i, acc.load(i))
+                    });
+                }
+                return;
+            }
+            if shared_total {
+                // The total in shared memory, each thread's own outputs: a thread keeps one sum
+                // per output in registers, so a warp's block of outputs can be twice the size.
+                let s_total = make_smem_tensor::<f32>(Layout::row_major((bm, bn)));
+                let t_total = thr_mma.partition_c(&s_total);
+                for i in 0..acc.size() {
+                    t_total.store(i, Float32::from(0.0f32));
+                }
+                for_range_carry(0, ranges, 1, (), |range, ()| {
+                    let acc = run_range(range);
+                    for i in 0..acc.size() {
+                        t_total.store(i, t_total.load(i) + acc.load(i));
+                    }
+                });
+                for i in 0..acc.size() {
+                    if_(elem_less(t_ids.coord(i), (rows, m)), || {
+                        let total = t_total.load(i);
+                        if_(accumulate.ne(0), || t_c_g.store(i, t_c_g.load(i) + total));
+                        if_(accumulate.eq(0), || t_c_g.store(i, total));
+                        if_(has_bias.ne(0), || {
+                            t_c_g.store(i, t_c_g.load(i) + t_bias.load(i))
+                        });
                     });
                 }
                 return;
@@ -555,7 +582,21 @@ fn main() {
     if paths.first().is_some_and(|a| a == "--try") {
         let n = |i: usize| paths[i].parse::<usize>().unwrap();
         let split = paths.get(9).is_some_and(|a| a == "split");
-        let kernel = build_shape(&paths[1], n(2), n(3), n(4), n(5), (n(6), n(7)), split);
+        let shared = paths.get(9).is_some_and(|a| a == "shared");
+        let kernel = build_shape(
+            &paths[1],
+            n(2),
+            n(3),
+            n(4),
+            n(5),
+            (n(6), n(7)),
+            split,
+            shared,
+        );
+        println!(
+            "shared memory: {} bytes",
+            kernel.signature().smem.launch_bytes(0)
+        );
         let shape = (n(2), n(3), 32 * n(6) * n(7));
         match split {
             true => check_split(&kernel, shape, 2 * n(2) - 5, 2 * n(3), 5 * n(4), 2),
@@ -576,7 +617,7 @@ fn main() {
         return;
     }
     for (i, &(name, bm, bn, warps, split)) in VARIANTS.iter().enumerate() {
-        let kernel = build_shape(name, bm, bn, BK, STAGES, warps, split);
+        let kernel = build_shape(name, bm, bn, BK, STAGES, warps, split, false);
         let threads = 32 * warps.0 * warps.1;
         if split {
             let shape = (bm, bn, threads);

@@ -490,7 +490,7 @@ impl SafeTensors {
     /// Read tensor `name` as bfloat16. Tensors stored that way come through exactly; others are
     /// rounded.
     pub fn load_bf16(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>> {
-        if matches!(self.dtype(name), Some("F8_E4M3" | "INT4")) {
+        if matches!(self.dtype(name), Some("F8_E4M3" | "INT4" | "INT8")) {
             return Ok(self
                 .load(name, shape)?
                 .into_iter()
