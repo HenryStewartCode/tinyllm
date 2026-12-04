@@ -5630,7 +5630,8 @@ mod tests {
                     let x = input_buffer(&gpu, Precision::Bf16, count, n).unwrap();
                     gpu.write_now(x, &to_tiles(&x16[first * n..(first + count) * n], count, n))
                         .unwrap();
-                    let out = gpu.alloc(count * m).unwrap();
+                    // Room for the rows past the step's that the kernels may touch.
+                    let out = gpu.alloc((count + PADDING_ROWS) * m).unwrap();
                     gpu.write_now(out, &start[first * m..(first + count) * m])
                         .unwrap();
                     launch_matmul(
