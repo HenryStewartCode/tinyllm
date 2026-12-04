@@ -937,6 +937,19 @@ fn main() {
                 }
             }
         }
+        // `gguf FILE`: unpack a GGUF file and print the model directory.
+        // `gguf-values TYPE IN OUT`: a GGUF tensor's bytes (type by number) as 32-bit values.
+        "gguf" => {
+            let dir = tinyllm::gguf::unpack(Path::new(&args[2])).unwrap();
+            println!("{}", dir.display());
+        }
+        "gguf-values" => {
+            let kind: u32 = args[2].parse().unwrap();
+            let bytes = std::fs::read(&args[3]).unwrap();
+            let values = tinyllm::gguf::dequantize(kind, &bytes).unwrap();
+            let out: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&args[4], out).unwrap();
+        }
         // `pairs MODEL PAIRS.json`: a cross-encoder's tokens and scores for `[[query, document],
         // ...]`, as JSON, for comparing with transformers.
         "pairs" => {

@@ -40,6 +40,7 @@ pub mod config;
 pub mod cuda;
 pub mod encoder;
 pub mod engine;
+pub mod gguf;
 pub mod grammar;
 pub mod lora;
 #[cfg_attr(not(target_os = "macos"), path = "metal/unsupported.rs")]

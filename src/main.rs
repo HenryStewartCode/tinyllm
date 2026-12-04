@@ -276,7 +276,25 @@ impl Args {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // A GGUF file is unpacked into a model directory beside it, once.
+    if let Some(file) = args
+        .model
+        .clone()
+        .filter(|path| tinyllm::gguf::is_gguf(path))
+    {
+        let start = Instant::now();
+        let dir = tinyllm::gguf::unpack(&file)?;
+        if start.elapsed().as_secs_f64() > 1.0 {
+            eprintln!(
+                "Unpacked {} into {} in {:.0}s",
+                file.display(),
+                dir.display(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        args.model = Some(dir);
+    }
     if !args.worker.is_empty() {
         return tinyllm::router::serve(
             args.worker.clone(),
