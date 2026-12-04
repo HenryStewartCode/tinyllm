@@ -8,7 +8,7 @@
 //! models (`llama`, `qwen2`, `qwen3` architectures) with byte-level BPE tokenizers (`gpt2`), and
 //! the tensor types F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K.
 
-use crate::safetensors::{bf16_to_f32, f16_to_f32};
+use crate::safetensors::f16_to_f32;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -226,7 +226,7 @@ fn dequantize_block(kind: u32, b: &[u8], out: &mut [f32]) {
             let (scales, qs) = (&b[..16], &b[16..80]);
             let (d, dmin) = (half(&b[80..]), half(&b[82..]));
             let mut is = 0;
-            for (n, q) in qs.chunks_exact(32).enumerate() {
+            for (n, q) in qs.as_chunks::<32>().0.iter().enumerate() {
                 for j in 0..4 {
                     for part in 0..2 {
                         let sc = scales[is];
@@ -255,7 +255,7 @@ fn dequantize_block(kind: u32, b: &[u8], out: &mut [f32]) {
             ];
             let scale = |i: usize| (aux[i / 4] >> (8 * (i % 4))) as u8 as i8 as f32 - 32.0;
             let (mut is, mut bit) = (0, 0u32);
-            for (n, q) in qs.chunks_exact(32).enumerate() {
+            for (n, q) in qs.as_chunks::<32>().0.iter().enumerate() {
                 for j in 0..4 {
                     for part in 0..2 {
                         let dl = d_all * scale(is);
@@ -275,7 +275,7 @@ fn dequantize_block(kind: u32, b: &[u8], out: &mut [f32]) {
         12 => {
             let (d, dmin) = (half(b), half(&b[2..]));
             let (scales, qs) = (&b[4..16], &b[16..144]);
-            for (pair, q) in qs.chunks_exact(32).enumerate() {
+            for (pair, q) in qs.as_chunks::<32>().0.iter().enumerate() {
                 let (s1, m1) = scale_min(2 * pair, scales);
                 let (s2, m2) = scale_min(2 * pair + 1, scales);
                 for l in 0..32 {
@@ -288,7 +288,7 @@ fn dequantize_block(kind: u32, b: &[u8], out: &mut [f32]) {
         13 => {
             let (d, dmin) = (half(b), half(&b[2..]));
             let (scales, qh, qs) = (&b[4..16], &b[16..48], &b[48..176]);
-            for (pair, q) in qs.chunks_exact(32).enumerate() {
+            for (pair, q) in qs.as_chunks::<32>().0.iter().enumerate() {
                 let (s1, m1) = scale_min(2 * pair, scales);
                 let (s2, m2) = scale_min(2 * pair + 1, scales);
                 for l in 0..32 {
@@ -652,16 +652,6 @@ pub fn unpack(file: &Path) -> Result<PathBuf> {
     std::fs::rename(&partial, dir.join("model.safetensors"))?;
     std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
     Ok(dir)
-}
-
-/// For checking [`dequantize`] against llama.cpp's own: a BF16 or F16 tensor as 32-bit values.
-pub fn widen(kind: u32, bytes: &[u8]) -> Vec<f32> {
-    (bytes.chunks_exact(2))
-        .map(|b| match kind {
-            30 => bf16_to_f32(u16::from_le_bytes([b[0], b[1]])),
-            _ => half(b),
-        })
-        .collect()
 }
 
 #[cfg(test)]
