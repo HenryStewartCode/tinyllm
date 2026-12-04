@@ -1135,11 +1135,16 @@ extern "C" __global__ void lora_expand(const float *h, int rank, const float *b,
 
 // One block per row, as rope_store, with the keys and values stored 16-bit in the tile layout:
 // the KV pools are `[slots, kv_dim]` matrices, so a page of 16 slots is one group of tiles.
+// Two of a layer's other small kernels can ride along, since for one request each costs a few
+// microseconds however little it does: with `q_weight`, head_norm's work first (a warp a head,
+// the same sums), and with `q_out`, queries_bf16's (the rotated queries as bfloat16 rows).
 extern "C" __global__ void rope_store_bf16(float *qkv, int stride, const float *cos_table,
                                            const float *sin_table, int n_heads, int n_kv_heads,
                                            int head_dim, const int *write_slots,
                                            __nv_bfloat16 *k_pool, __nv_bfloat16 *v_pool,
-                                           int kv_chunks) {
+                                           int kv_chunks, const float *q_weight,
+                                           const float *k_weight, float eps,
+                                           __nv_bfloat16 *q_out) {
     // Any number of threads a block: each takes every `blockDim.x`-th element.
     const int row = blockIdx.x, lane = threadIdx.x, half = head_dim / 2, step = blockDim.x;
     const int kv_dim = n_kv_heads * head_dim;
@@ -1150,12 +1155,31 @@ extern "C" __global__ void rope_store_bf16(float *qkv, int stride, const float *
     const float *s = sin_table + (size_t)row * half;
     const int slot = write_slots[row];
 
+    if (q_weight) {
+        const int in_warp = lane % WARP;
+        for (int head = lane / WARP; head < n_heads + n_kv_heads; head += step / WARP) {
+            float *x = queries + head * head_dim;
+            const float *weight = head < n_heads ? q_weight : k_weight;
+            float sum = 0;
+            for (int i = in_warp; i < head_dim; i += WARP)
+                sum += x[i] * x[i];
+            const float scale = 1.0f / sqrtf(warp_sum(sum) / head_dim + eps);
+            for (int i = in_warp; i < head_dim; i += WARP)
+                x[i] *= scale * weight[i];
+        }
+        __syncthreads();
+    }
+    __nv_bfloat16 *q_row = q_out + (size_t)row * n_heads * head_dim;
     for (int t = lane; t < n_heads * half; t += step) {
         const int i = t % half;
         float *head = queries + (t / half) * head_dim;
         const float a = head[i], b = head[i + half];
         head[i] = a * c[i] - b * s[i];
         head[i + half] = b * c[i] + a * s[i];
+        if (q_out) {
+            q_row[(t / half) * head_dim + i] = __float2bfloat16(head[i]);
+            q_row[(t / half) * head_dim + i + half] = __float2bfloat16(head[i + half]);
+        }
     }
     for (int t = lane; t < n_kv_heads * half; t += step) {
         const int i = t % half, offset = (t / half) * head_dim;

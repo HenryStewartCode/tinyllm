@@ -1632,6 +1632,12 @@ impl CudaBackend {
     }
 
     /// Queue the rotation of queries and keys, and storing keys and values in their KV slots.
+    /// The layer's head norms' weights, if `rope_store_bf16` applies them (see `kernels.cu`).
+    fn fused_head_norms(&self, layer: &Layer) -> Option<(Pointer, Pointer)> {
+        let fused = self.precision == Precision::Bf16 && !self.architecture.full_qk_norms;
+        layer.head_norms.filter(|_| fused)
+    }
+
     fn rope_and_store(&self, layer: &Layer, batch: usize, step: &StepPointers) -> Result<()> {
         let head_dim = self.head_dim;
         let kv_dim = self.n_kv_heads * head_dim;
@@ -1647,6 +1653,21 @@ impl CudaBackend {
             Arg::Ptr(layer.k_pool),
             Arg::Ptr(layer.v_pool),
             Arg::Int(kv_dim / TILE),
+            // The 16-bit kernel also normalizes the heads and writes the attention's queries.
+            Arg::Ptr(
+                self.fused_head_norms(layer)
+                    .map_or(Pointer::NULL, |(q, _)| q),
+            ),
+            Arg::Ptr(
+                self.fused_head_norms(layer)
+                    .map_or(Pointer::NULL, |(_, k)| k),
+            ),
+            Arg::Float(self.eps),
+            Arg::Ptr(
+                self.flash
+                    .as_ref()
+                    .map_or(Pointer::NULL, |flash| flash.queries),
+            ),
         ];
         match self.precision {
             // 256 threads a row: with one warp this was 15 of a layer's 90 microseconds for
@@ -2740,17 +2761,20 @@ impl CudaBackend {
         let q_dim = self.n_heads * head_dim;
         let stride = q_dim + 2 * self.n_kv_heads * head_dim;
         let scale = self.architecture.attention_scale;
-        self.gpu.launch_blocks(
-            self.kernels.queries_bf16,
-            [batch, 1],
-            128,
-            &[
-                Arg::Ptr(self.qkv),
-                Arg::Int(stride),
-                Arg::Ptr(flash.queries),
-                Arg::Int(q_dim),
-            ],
-        )?;
+        // `rope_store_bf16` wrote the queries, unless the weights aren't 16-bit.
+        if self.precision != Precision::Bf16 {
+            self.gpu.launch_blocks(
+                self.kernels.queries_bf16,
+                [batch, 1],
+                128,
+                &[
+                    Arg::Ptr(self.qkv),
+                    Arg::Int(stride),
+                    Arg::Ptr(flash.queries),
+                    Arg::Int(q_dim),
+                ],
+            )?;
+        }
         // No more blocks than a step of this many rows can use (a row of 65,000 tokens has 32
         // chunks; with more, blocks take several): for one row, the thousands of idle blocks
         // of the full grid took longer to start than the attention itself.
@@ -3135,6 +3159,7 @@ impl CudaBackend {
                 if let Some((q_weight, k_weight)) = layer.head_norms {
                     match self.architecture.full_qk_norms {
                         true => self.full_qk_norms(q_weight, k_weight, batch)?,
+                        false if self.fused_head_norms(layer).is_some() => {}
                         false => self.head_norms(q_weight, k_weight, batch)?,
                     }
                 }
