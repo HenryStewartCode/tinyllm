@@ -171,8 +171,9 @@ quarter after 20 seconds of decoding Qwen3-4B), so served replies come out somew
 
 Mixtures of experts run on Metal too (all the families below), and so does DeepSeek's
 latent attention: with 64 GB of memory, the real DeepSeek-V2-Lite-Chat (16B parameters, 31 GB)
-runs on the GPU of an M1 Max. GPT-OSS runs there with its experts unpacked to 16 bits (the real
-`gpt-oss-20b` hasn't been tried on it). `--quantization int8` doesn't run on Metal yet; with
+runs on the GPU of an M1 Max. GPT-OSS runs there with its experts unpacked to 16 bits: the real
+`gpt-oss-20b` takes 50 GB of memory that way, loads in 44 s and writes 26 tokens a second on an
+M1 Max with 64 GB. `--quantization int8` doesn't run on Metal yet; with
 `--device auto` such a model runs on the CPU instead. The KV cache is 32-bit, and its size comes
 from `--cache-mb` as on the CPU.
 
@@ -1093,7 +1094,8 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   of them, against 5.7e-2 for 16-bit rounding. The real `gpt-oss-20b` answers and reasons sensibly,
   keeps to JSON schemas in its answer, and calls a weather tool, then answers from its result.
   On the Apple GPU a small random GPT-OSS (`scripts/make_gpt_oss.py`), plain and packed in MXFP4,
-  matches the CPU to within 4e-5, with the same 32 greedy tokens.
+  matches the CPU to within 4e-5, with the same 32 greedy tokens, and the real `gpt-oss-20b`
+  reasons and answers a question there.
 - **A real mixture of experts:** Granite 3.1 1B-A400M matches 32-bit `transformers` to within
   2.2e-4 on the CPU, and its greedy generations are identical for 32 tokens on the CPU and the GPU
   (where `transformers`' 16-bit mode diverged after one token on one prompt).
