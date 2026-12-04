@@ -141,7 +141,7 @@ pub fn build_shape(
                 &Layout::row_major((threads * 8 / bk, bk / 8)),
                 &Layout::row_major((1, 8)),
             );
-            let thr_g2s = g2s.get_slice(tid);
+            let thr_g2s = g2s.copy_thread_view(tid);
             let t_a_g = thr_g2s.partition_s(&g_a);
             let t_a_s = thr_g2s.partition_d(&s_a);
             let t_b_g = thr_g2s.partition_s(&g_b);
@@ -151,14 +151,14 @@ pub fn build_shape(
                 make_mma_atom(MmaOp::Sm80(MmaKind::M16N8K16F32BF16)),
                 Layout::col_major((warps.0, warps.1, 1)),
             );
-            let thr_mma = mma.get_slice(tid);
-            let r_a = thr_mma.partition_fragment_a::<BF16, _>(&s_a.slice((.., .., 0)));
-            let r_b = thr_mma.partition_fragment_b::<BF16, _>(&s_b.slice((.., .., 0)));
-            let t_c_g = thr_mma.partition_c(&g_c);
-            let t_bias = thr_mma.partition_c(&g_bias);
-            let t_ids = thr_mma.partition_c(&g_ids);
+            let thr_mma = mma.mma_thread_view(tid);
+            let r_a = thr_mma.create_fragment_a::<BF16, _>(&s_a.slice((.., .., 0)));
+            let r_b = thr_mma.create_fragment_b::<BF16, _>(&s_b.slice((.., .., 0)));
+            let t_c_g = thr_mma.create_thread_view_c(&g_c);
+            let t_bias = thr_mma.create_thread_view_c(&g_bias);
+            let t_ids = thr_mma.create_thread_view_c(&g_ids);
             // `acc` holds the current range's sum, `total` the earlier ranges'.
-            let acc = thr_mma.partition_fragment_c::<f32, _>(&g_c);
+            let acc = thr_mma.create_fragment_c::<f32, _>(&g_c);
 
             let s2r_a = make_tiled_copy_a(
                 &make_copy_atom::<BF16>(CopyOp::LdMatrix {
@@ -174,8 +174,8 @@ pub fn build_shape(
                 }),
                 &mma,
             );
-            let thr_s2r_a = s2r_a.get_slice(tid);
-            let thr_s2r_b = s2r_b.get_slice(tid);
+            let thr_s2r_a = s2r_a.copy_thread_view(tid);
+            let thr_s2r_b = s2r_b.copy_thread_view(tid);
             let t_a_s_view = thr_s2r_a.partition_s(&s_a);
             let t_b_s_view = thr_s2r_b.partition_s(&s_b);
             let r_a_view = thr_s2r_a.retile_d(&r_a);
@@ -273,7 +273,7 @@ pub fn build_shape(
                 // The total in shared memory, each thread's own outputs: a thread keeps one sum
                 // per output in registers, so a warp's block of outputs can be twice the size.
                 let s_total = make_smem_tensor::<f32>(Layout::row_major((bm, bn)));
-                let t_total = thr_mma.partition_c(&s_total);
+                let t_total = thr_mma.create_thread_view_c(&s_total);
                 for i in 0..acc.size() {
                     t_total.store(i, Float32::from(0.0f32));
                 }
@@ -295,7 +295,7 @@ pub fn build_shape(
                 }
                 return;
             }
-            let total = thr_mma.partition_fragment_c::<f32, _>(&g_c);
+            let total = thr_mma.create_fragment_c::<f32, _>(&g_c);
             total.fill(0.0);
             let total = for_range_carry(0, ranges, 1, total, |range, total| {
                 let acc = run_range(range);
