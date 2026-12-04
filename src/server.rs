@@ -34,6 +34,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tower_http::cors::CorsLayer;
 
 mod anthropic;
+mod fetch;
 mod ollama;
 
 /// Largest request body accepted, which is what limits prompt size in practice.
@@ -88,6 +89,8 @@ pub struct Server {
     pub images: Option<crate::vision::ImageInput>,
     /// The model's classification head, if it has one: for `/v1/classify` and `/classify`.
     pub classifier: Option<Classifier>,
+    /// Whether to fetch the pictures requests name by URL (`--fetch-images`).
+    pub fetch_images: bool,
 }
 
 struct App {
@@ -1243,7 +1246,17 @@ fn prepare_chat(app: &App, request: &ChatRequest) -> Result<ChatPrompt, ApiError
                 let invalid = |err: anyhow::Error| ApiError::invalid(format!("{err:#}"));
                 let pictures = (sources.iter().enumerate())
                     .map(|(i, source)| {
-                        (images.prepare(source))
+                        let patches = match app.server.fetch_images && crate::vision::is_url(source)
+                        {
+                            // On a worker thread that may block (`prepare`).
+                            true => tokio::task::block_in_place(|| {
+                                tokio::runtime::Handle::current()
+                                    .block_on(fetch::fetch(source.trim()))
+                            })
+                            .and_then(|bytes| images.prepare_bytes(&bytes)),
+                            false => images.prepare(source),
+                        };
+                        patches
                             .with_context(|| format!("image {}", i + 1))
                             .map_err(invalid)
                     })

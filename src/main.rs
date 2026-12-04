@@ -234,6 +234,11 @@ struct Args {
     #[arg(long)]
     speculative_draft_model_path: Option<PathBuf>,
 
+    /// With --serve, fetch the pictures requests name by http or https URL (up to 20 MB each).
+    /// The server then requests whatever address a client names, so only for clients you trust
+    #[arg(long)]
+    fetch_images: bool,
+
     /// Which waiting requests start first
     #[arg(long, value_enum, default_value_t = ScheduleArg::Fcfs)]
     schedule_policy: ScheduleArg,
@@ -556,6 +561,7 @@ fn main() -> Result<()> {
                 config: Arc::new(config.clone()),
                 images: tinyllm::vision::ImageInput::load(args.model(), &config)?,
                 classifier: tinyllm::server::Classifier::load(args.model(), config.hidden_size)?,
+                fetch_images: args.fetch_images,
             },
             &format!("{}:{}", args.host, args.port),
         );

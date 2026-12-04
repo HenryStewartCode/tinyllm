@@ -400,7 +400,9 @@ so a follow-up question about the same picture only runs the new words.
 
 Encoding the 448×336 test picture takes 5 s on the M1 Max's CPU and 0.11 s on the RTX 2000 Ada.
 
-Limits for now: pictures must be sent as data (URLs aren't fetched), there's no video, and
+Pictures are sent as data, or, on a server started with `--fetch-images`, named by `http` or
+`https` URL (up to 20 MB, a few redirects; the server then requests whatever address a client
+names, so it's off unless asked for). Limits for now: there's no video, and
 Qwen2.5-VL is the only vision model. Like `transformers`, tinyllm applies the repetition penalty
 from the model's `generation_config.json` (1.05 here), which is why it may say "picture" where an
 unpenalized run says "image" twice. [`scripts/vision_test.py`](scripts/vision_test.py) tries
@@ -649,6 +651,7 @@ cargo run --release -- -m models/Qwen2.5-0.5B-Instruct --chat --system "You are 
 | `--parallel N` | 32 CPU, 256 GPU | requests in progress at once |
 | `--speculative-algorithm A` | none | `ngram`, `standalone` or `eagle3` to guess tokens ahead (see [Speculative decoding](#speculative-decoding)) |
 | `--speculative-draft-model-path DIR` | | the smaller model that guesses for `standalone` |
+| `--fetch-images` | off | With `--serve`, fetch pictures that requests name by `http` or `https` URL. |
 | `--schedule-policy P` | fcfs | `fcfs`, or `lpm` to start the requests with the longest cached prefix first (with up to 128 waiting) |
 | `--speculative-num-draft-tokens N` | 6 | the most tokens to guess ahead per request |
 | `--speculative-eagle-topk K` | 1 | with EAGLE-3: how many runs of guesses to check at once, a small tree of them |
@@ -1104,7 +1107,7 @@ speed is level on those models; what's missing is breadth.
 | Sliding-window attention, logit soft-capping | yes | yes |
 | Embedding models | yes | yes, with last-token pooling |
 | Rerank models | yes | yes, rerankers that judge with "yes" and "no" (Qwen3-Reranker); **no** cross-encoders with classification heads (BERT-style) |
-| Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data. **No URL fetching, no video, no other vision models** |
+| Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data or fetched by URL (`--fetch-images`). **No video, no other vision models** |
 | Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (not yet compared with `transformers` on a real reward model) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |

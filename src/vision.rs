@@ -155,6 +155,11 @@ impl ImageInput {
     pub fn prepare(&self, source: &str) -> Result<Patches> {
         self.preprocessor.prepare(&decode(&image_bytes(source)?)?)
     }
+
+    /// Cut an image file's bytes into patches.
+    pub fn prepare_bytes(&self, bytes: &[u8]) -> Result<Patches> {
+        self.preprocessor.prepare(&decode(bytes)?)
+    }
 }
 
 /// The bytes of an image a request sent: a data URL (`data:image/png;base64,...`) or bare base64.
@@ -169,13 +174,19 @@ pub fn image_bytes(source: &str) -> Result<Vec<u8>> {
             );
             data
         }
-        None if source.starts_with("http://") || source.starts_with("https://") => bail!(
-            "images can't be fetched from URLs yet: send the image itself, as a data URL \
-             (data:image/png;base64,...)"
+        None if is_url(source) => bail!(
+            "this server doesn't fetch images from URLs (start it with --fetch-images): send \
+             the image itself, as a data URL (data:image/png;base64,...)"
         ),
         None => source,
     };
     base64_decode(data).context("the image isn't valid base64")
+}
+
+/// Whether an image's source is a web address, not the image itself.
+pub fn is_url(source: &str) -> bool {
+    let source = source.trim();
+    source.starts_with("http://") || source.starts_with("https://")
 }
 
 /// Decode base64 in either alphabet (standard or URL-safe), padded or not, ignoring whitespace.

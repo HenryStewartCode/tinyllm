@@ -1,7 +1,7 @@
 """Send a picture to a tinyllm server in each API's format, and check that a picture and a text
 request give the same replies together as alone.
 
-    python3 scripts/vision_test.py PICTURE.png PORT
+    python3 scripts/vision_test.py PICTURE.png PORT [URL_OF_THE_SAME_PICTURE]
 
 Needs only the standard library."""
 import base64, json, sys, threading, time, urllib.request
@@ -32,8 +32,15 @@ out, t = call({"model": "x", "stream": False, "options": {"temperature": 0}, "me
 print(f"{t:.1f}s ollama chat", out.get("message", out))
 out, t = call({"model": "x", "stream": False, "options": {"temperature": 0}, "prompt": "What shape is green?", "images": [b64]}, "/api/generate")
 print(f"{t:.1f}s ollama generate", out.get("response", out))
-out, _ = call({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}]}]})
-print("a URL:", out)
+if len(sys.argv) > 3:
+    # The same picture by URL (a server started with --fetch-images) reads the same.
+    by_url = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": sys.argv[3]}}, {"type": "text", "text": "Describe this picture in one sentence."}]}], "temperature": 0, "max_tokens": 40}
+    print("by URL same as sent:", content(call(by_url)[0]) == content(call(body | {"messages": body["messages"][:1]})[0]))
+    out, _ = call({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": sys.argv[3] + ".missing"}}]}]})
+    print("a URL with nothing there:", out)
+else:
+    out, _ = call({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}]}]})
+    print("a URL:", out)
 out, _ = call({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]})
 print("not an image:", out)
 
