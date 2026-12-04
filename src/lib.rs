@@ -38,6 +38,7 @@ pub mod cache;
 pub mod chat;
 pub mod config;
 pub mod cuda;
+pub mod encoder;
 pub mod engine;
 pub mod grammar;
 pub mod lora;

@@ -937,6 +937,23 @@ fn main() {
                 }
             }
         }
+        // `pairs MODEL PAIRS.json`: a cross-encoder's tokens and scores for `[[query, document],
+        // ...]`, as JSON, for comparing with transformers.
+        "pairs" => {
+            let reranker = tinyllm::encoder::Reranker::load(Path::new(&args[2]), 8).unwrap();
+            let pairs: Vec<(String, String)> =
+                serde_json::from_str(&std::fs::read_to_string(&args[3]).unwrap()).unwrap();
+            let out: Vec<serde_json::Value> = pairs
+                .iter()
+                .map(|(query, document)| {
+                    serde_json::json!({
+                        "tokens": reranker.tokens(query, document),
+                        "logits": reranker.pair_logits(query, document),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&out).unwrap());
+        }
         // `linear PTX NAME BM BN THREADS BK ROWS...`: time a `tinyllm_linear` shape on Qwen2.5-7B's
         // matrices (zeros), with ranges of an eighth of K.
         "linear" => {

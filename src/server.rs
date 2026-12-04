@@ -1834,17 +1834,7 @@ async fn rerank(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Ap
             "this model's vocabulary has no \"yes\" and \"no\" tokens to rerank with",
         ));
     };
-    let texts: Vec<String> = request
-        .documents
-        .iter()
-        .map(|document| match document {
-            Value::String(text) => Ok(text.clone()),
-            other => other["text"]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| ApiError::invalid("a document must be a string or have a \"text\"")),
-        })
-        .collect::<Result<_, _>>()?;
+    let texts = request.texts()?;
     let instruction = request.instruction.as_deref().unwrap_or(RERANK_INSTRUCTION);
     let (prefix, suffix) = (
         tokenizer.encode(RERANK_PREFIX, false),
@@ -1898,26 +1888,134 @@ async fn rerank(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Ap
         let score = score.ok_or_else(|| ApiError::internal("the engine stopped unexpectedly"))?;
         scored.push((index, score));
     }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored.truncate(request.top_n.unwrap_or(scored.len()));
-    let results: Vec<Value> = scored
-        .iter()
-        .map(|&(index, score)| {
-            let mut result = json!({ "index": index, "relevance_score": score });
-            if request.return_documents {
-                result["document"] = json!({ "text": texts[index] });
-            }
-            result
-        })
-        .collect();
-    Ok(json_response(
-        StatusCode::OK,
-        &json!({
-            "model": app.server.model_name,
-            "results": results,
-            "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
-        }),
-    ))
+    Ok(request.response(&app.server.model_name, &texts, scored, tokens))
+}
+
+impl RerankRequest {
+    /// The documents' texts.
+    fn texts(&self) -> Result<Vec<String>, ApiError> {
+        (self.documents.iter())
+            .map(|document| match document {
+                Value::String(text) => Ok(text.clone()),
+                other => (other["text"].as_str().map(str::to_string)).ok_or_else(|| {
+                    ApiError::invalid("a document must be a string or have a \"text\"")
+                }),
+            })
+            .collect()
+    }
+
+    /// The reply: the documents by score, the best first.
+    fn response(
+        &self,
+        model: &str,
+        texts: &[String],
+        mut scored: Vec<(usize, f32)>,
+        tokens: usize,
+    ) -> Response {
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(self.top_n.unwrap_or(scored.len()));
+        let results: Vec<Value> = scored
+            .iter()
+            .map(|&(index, score)| {
+                let mut result = json!({ "index": index, "relevance_score": score });
+                if self.return_documents {
+                    result["document"] = json!({ "text": texts[index] });
+                }
+                result
+            })
+            .collect();
+        json_response(
+            StatusCode::OK,
+            &json!({
+                "model": model,
+                "results": results,
+                "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
+            }),
+        )
+    }
+}
+
+/// A cross-encoder (see [`crate::encoder`]) and the name it's served under.
+struct RerankerApp {
+    /// One request at a time: the model uses every thread it has for each pair.
+    reranker: Mutex<crate::encoder::Reranker>,
+    name: String,
+    created: u64,
+}
+
+/// `/v1/rerank` for a cross-encoder: each document read together with the query.
+async fn rerank_pairs(
+    State(app): State<Arc<RerankerApp>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let request: RerankRequest = parse_body(&body)?;
+    let texts = request.texts()?;
+    let (scored, tokens) = tokio::task::block_in_place(|| {
+        let reranker = app.reranker.lock().expect("not poisoned");
+        let mut tokens = 0;
+        let scored = (texts.iter().enumerate())
+            .map(|(index, text)| {
+                let (score, count) = reranker.score(&request.query, text);
+                tokens += count;
+                (index, score)
+            })
+            .collect();
+        (scored, tokens)
+    });
+    Ok(request.response(&app.name, &texts, scored, tokens))
+}
+
+/// Serve a cross-encoder until Ctrl-C: `/v1/rerank` and `/rerank`, and what clients ask a
+/// server about itself.
+pub fn serve_reranker(
+    reranker: crate::encoder::Reranker,
+    name: String,
+    address: &str,
+) -> Result<()> {
+    let app = Arc::new(RerankerApp {
+        reranker: Mutex::new(reranker),
+        name,
+        created: unix_time(),
+    });
+    let models = |State(app): State<Arc<RerankerApp>>| async move {
+        json_response(
+            StatusCode::OK,
+            &json!({ "object": "list", "data": [{ "id": app.name, "object": "model",
+                     "created": app.created, "owned_by": "tinyllm" }] }),
+        )
+    };
+    let info = |State(app): State<Arc<RerankerApp>>| async move {
+        json_response(
+            StatusCode::OK,
+            &json!({ "model_path": app.name, "is_generation": false }),
+        )
+    };
+    let router = Router::new()
+        .route("/v1/rerank", post(rerank_pairs))
+        .route("/rerank", post(rerank_pairs))
+        .route("/v1/models", get(models))
+        .route("/get_model_info", get(info))
+        .route("/", get(|| async { "tinyllm is running" }))
+        .route("/health", get(|| async { StatusCode::OK }))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(CorsLayer::permissive())
+        .with_state(app);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .with_context(|| format!("couldn't listen on {address}"))?;
+        eprintln!("Serving /v1/rerank on http://{address}");
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .context("the server failed")
+    })
 }
 
 /// `/load_lora_adapter` and `/unload_lora_adapter`, as SGLang takes them.

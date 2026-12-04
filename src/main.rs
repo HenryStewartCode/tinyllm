@@ -283,6 +283,29 @@ fn main() -> Result<()> {
             &format!("{}:{}", args.host, args.port),
         );
     }
+    if args.model.is_some() && tinyllm::encoder::is_encoder(args.model()) {
+        // A cross-encoder (BERT, XLM-RoBERTa): not a model that generates, only one to rerank with.
+        if !args.serve {
+            bail!("this model is a cross-encoder, which only reranks: start it with --serve");
+        }
+        let start = Instant::now();
+        let threads = args.threads.unwrap_or_else(default_threads);
+        let reranker = tinyllm::encoder::Reranker::load(args.model(), threads)?;
+        let name = (args.model().file_name()).map_or_else(
+            || "reranker".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        eprintln!(
+            "Loaded the cross-encoder {name} with {}M parameters on the CPU in {:.1}s",
+            reranker.num_params / 1_000_000,
+            start.elapsed().as_secs_f64()
+        );
+        return tinyllm::server::serve_reranker(
+            reranker,
+            name,
+            &format!("{}:{}", args.host, args.port),
+        );
+    }
     if !args.serve && !args.chat && args.prompt.is_none() {
         bail!("nothing to do: pass --prompt \"some text\", --chat, or --serve");
     }

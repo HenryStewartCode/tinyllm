@@ -437,6 +437,16 @@ curl http://127.0.0.1:8000/v1/rerank -H 'Content-Type: application/json' \
   -d '{"query": "What is the capital of China?", "documents": ["The capital of China is Beijing.", "Gravity attracts bodies."]}'
 ```
 
+Cross-encoders built like BERT work too: `cross-encoder/ms-marco-MiniLM-*` (BERT, WordPiece) and
+`BAAI/bge-reranker-*` (XLM-RoBERTa, SentencePiece's unigram pieces). They read the query and each
+document together and score the pair with a head of their own; the score returned is its sigmoid.
+A server started on one serves only `/v1/rerank` (and `/rerank`), on the CPU in 32 bits:
+
+```bash
+./download.sh BAAI/bge-reranker-base
+tinyllm -m models/bge-reranker-base --serve
+```
+
 ### Classification and reward models
 
 A checkpoint with a classification head on a decoder (`score.weight`, as `transformers`'
@@ -1031,6 +1041,11 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   CPU, and on the GPU in 16 bits as closely as `transformers`' own 16-bit mode).
 - **Reranking:** Qwen3-Reranker-0.6B's scores through `/v1/rerank` are the same as its model
   card's code with `transformers` gives, to six decimal places.
+- **Cross-encoders:** `scripts/compare_reranker.py` compares the pairs' tokens and scores with
+  `transformers` on seven pairs (short, cut at 512 tokens, accented, Chinese, symbols and URLs,
+  stray whitespace): on `cross-encoder/ms-marco-MiniLM-L6-v2` and `BAAI/bge-reranker-base` the
+  tokens are the same and the scores within 5e-6. XLM-RoBERTa's text is normalized with NFKC,
+  which stands in for SentencePiece's own table.
 - **SGLang's frontend language:** `scripts/sgl_frontend_test.py` runs a program in it, with
   `sglang` 0.5.10's Python package, against a tinyllm server (Qwen2.5-0.5B on the Apple GPU):
   `gen` in a chat, `select` among three choices (which scores each choice's tokens), `gen` held
@@ -1156,7 +1171,7 @@ speed is level on those models; what's missing is breadth.
 | Architectures | many | Llama-style (Llama, Mistral, Qwen2/3, SmolLM2/3, Phi-3, Granite, Gemma 1–3) and mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, Granite MoE, GPT-OSS, and DeepSeek V2/V3, with only the latent in the cache on the GPUs: on a B200, 2–3.2x behind SGLang on DeepSeek-V2-Lite-Chat and 3.1–5.1x on Qwen3-30B-A3B). **No hybrid attention models (Qwen3-Next, Jamba)** |
 | Sliding-window attention, logit soft-capping | yes | yes |
 | Embedding models | yes | yes, with last-token pooling |
-| Rerank models | yes | yes, rerankers that judge with "yes" and "no" (Qwen3-Reranker); **no** cross-encoders with classification heads (BERT-style) |
+| Rerank models | yes | yes: rerankers that judge with "yes" and "no" (Qwen3-Reranker), and cross-encoders with classification heads (BERT and XLM-RoBERTa), the latter on the CPU only |
 | Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data or fetched by URL (`--fetch-images`). **No video, no other vision models** |
 | Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head; no real reward model run yet) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
