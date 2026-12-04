@@ -87,6 +87,8 @@ weights, faster generation:
   `Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4`) load as they are. The NVIDIA GPU keeps the 4-bit values,
   with each group's zero point and scale, and multiplies them exactly; the CPU and Apple GPU
   unpack them into 32-bit numbers, which hold them exactly but take 8 times the memory.
+- **8-bit GPTQ checkpoints** (such as `Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int8`) load too, unpacked
+  into ordinary weights on every backend (16-bit on the NVIDIA GPU, so not exactly).
 - **`--quantization int8`** stores each layer's weights in one byte, with a scale for every 128
   along a row, on the GPU. The embeddings and output projection stay 16-bit.
 
@@ -116,6 +118,10 @@ and GPTQ's layouts, and runs `transformers` in 32 bits on them. On Qwen2.5-0.5B'
 checkpoints the CPU matches that to within 2.3e-4, with 32-token greedy generations identical,
 and the GPU as closely as 16-bit weights do (largest difference 0.3 to 1.9, the most likely token
 agreeing at 95–100% of positions). Batching changes nothing on the GPU.
+`scripts/compare_gptq.py` does the unpacking with numpy alone and compares tinyllm on the
+checkpoint with tinyllm on the unpacked weights: on Qwen2.5-0.5B's 4- and 8-bit GPTQ checkpoints
+the logits are the same numbers on the CPU, and the 8-bit one's on the Apple GPU. The 8-bit
+checkpoint hasn't been run on an NVIDIA GPU or compared with `transformers`.
 
 The compiled kernels are in [`src/cuda/kernels.ptx`](src/cuda/kernels.ptx). To change them, edit
 [`kernels.cu`](src/cuda/kernels.cu) and run [`build_kernels.sh`](src/cuda/build_kernels.sh), which
@@ -1098,7 +1104,7 @@ speed is level on those models; what's missing is breadth.
 | GPU execution | yes | **one NVIDIA GPU**, or an Apple GPU through Metal; no AMD. Level for one stream, faster under load: see [Performance](#performance) |
 | Reusable compiled batches (CUDA graphs) | yes | yes, for batches of up to 64 |
 | Scheduling overlapped with the GPU's work | yes | not needed so far: scheduling, sampling and streaming take 0–3% of each step with up to 256 requests at once (Qwen2.5-0.5B on the RTX 2000 Ada), and the GPU is busy 96% of the time. `/metrics` shows the split as `tinyllm_forward_seconds_total` |
-| Quantized weights | yes: FP8, INT8, AWQ, GPTQ, GGUF, bitsandbytes, MXFP4 and more | FP8 and 4-bit AWQ/GPTQ checkpoints, 8-bit integers, and GPT-OSS's MXFP4 experts, on the NVIDIA GPU (the CPU and Apple GPU unpack quantized checkpoints); bfloat16 weights stay 16-bit on the CPU. **No GGUF, bitsandbytes, or GPTQ with 8 bits** |
+| Quantized weights | yes: FP8, INT8, AWQ, GPTQ, GGUF, bitsandbytes, MXFP4 and more | FP8, 4-bit AWQ/GPTQ and 8-bit GPTQ checkpoints, 8-bit integers, and GPT-OSS's MXFP4 experts, on the NVIDIA GPU (the CPU and Apple GPU unpack quantized checkpoints); bfloat16 weights stay 16-bit on the CPU. **No GGUF or bitsandbytes** |
 | Tool calling, with `tool_choice` and strict schemas | yes, with parsers for many model families | yes, for the families that run here: Qwen and Hermes, Mistral, Llama 3, and GPT-OSS's harmony messages |
 | Reasoning parsers, thinking budgets | yes, for many families | yes, for `<think>` models (Qwen3, SmolLM3, DeepSeek-R1 and others) and GPT-OSS's harmony channels (budgets for `<think>` models only) |
 | Speculative decoding | yes: EAGLE (with draft trees), MTP, draft models, n-grams | EAGLE-3 heads, draft models and n-grams, with replies exactly as without it; EAGLE-3 accepts as many tokens a step as SGLang's with the same head. EAGLE-3 draft trees as branches off the main guesses and off each other (`--speculative-eagle-topk`). **No MTP** |

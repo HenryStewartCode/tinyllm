@@ -456,8 +456,8 @@ impl Config {
                 // GPT-OSS's experts, which the loaders recognize by their tensors.
                 Some("mxfp4") => {}
                 method => bail!(
-                    "{} quantization isn't supported yet (FP8 checkpoints with 128x128 blocks, and \
-                     4-bit AWQ and GPTQ ones, are)",
+                    "{} quantization isn't supported yet (FP8 checkpoints with 128x128 blocks, \
+                     4-bit AWQ and 4- and 8-bit GPTQ ones, are)",
                     method.unwrap_or("this kind of")
                 ),
             }

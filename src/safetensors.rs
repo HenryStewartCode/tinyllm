@@ -45,6 +45,9 @@ pub struct Int4Format {
     pub packing: Packing,
     /// How many inputs share each scale and zero point, or `None` for a whole row.
     pub group_size: Option<usize>,
+    /// Bits a value: 4, or for GPTQ 8 as well (which are multiplied out when loaded:
+    /// [`SafeTensors::load_int4`] doesn't give them).
+    pub bits: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,8 +89,9 @@ impl Int4Format {
         };
         let bits = config["bits"].as_u64().unwrap_or(4);
         ensure!(
-            bits == 4,
-            "{bits}-bit AWQ and GPTQ checkpoints aren't supported (4-bit ones are)"
+            bits == 4 || (bits == 8 && matches!(packing, Packing::Gptq { .. })),
+            "{bits}-bit checkpoints of this kind aren't supported (4-bit AWQ and 4- and 8-bit \
+             GPTQ ones are)"
         );
         let group_size = match config["group_size"].as_i64().unwrap_or(128) {
             -1 => None,
@@ -97,6 +101,7 @@ impl Int4Format {
         Ok(Some(Self {
             packing,
             group_size,
+            bits: bits as u32,
         }))
     }
 }
@@ -267,10 +272,11 @@ impl SafeTensors {
         self.tensors.contains_key(name) || self.int4_prefix(name).is_some()
     }
 
-    /// How tensor `name` is stored: `"BF16"`, `"F16"`, `"F32"`..., or `"INT4"` for a weight
-    /// quantized to 4 bits.
+    /// How tensor `name` is stored: `"BF16"`, `"F16"`, `"F32"`..., or `"INT4"` or `"INT8"` for a
+    /// weight quantized to 4 or 8 bits.
     pub fn dtype(&self, name: &str) -> Option<&str> {
         match self.int4_prefix(name) {
+            Some(_) if self.int4.is_some_and(|format| format.bits == 8) => Some("INT8"),
             Some(_) => Some("INT4"),
             None => self
                 .tensors
@@ -294,6 +300,9 @@ impl SafeTensors {
     /// columns, which for GPTQ with the columns reordered ("act order") isn't possible, so that's
     /// an error here (though [`SafeTensors::load`] can still read the weight).
     pub fn load_int4(&self, name: &str, shape: &[usize]) -> Result<Option<Int4Matrix>> {
+        if self.int4.is_some_and(|format| format.bits != 4) {
+            return Ok(None);
+        }
         match self.int4_parts(name, shape)? {
             None => Ok(None),
             Some((matrix, None)) => Ok(Some(matrix)),
@@ -335,13 +344,18 @@ impl SafeTensors {
                 .map(|&b| u32::from_le_bytes(b))
                 .collect())
         };
+        // GPTQ's values to a word, and the value at `index` of one.
+        let per_word = (32 / format.bits) as usize;
+        let field = |word: u32, index: usize| {
+            ((word >> (format.bits as usize * index)) & ((1 << format.bits) - 1)) as u8
+        };
         let nibble = |word: u32, index: usize| ((word >> (4 * index)) & 15) as u8;
         // Scales are `[groups, out]` in both formats.
         let stored_scales = self.load(&format!("{prefix}.scales"), &[groups, rows])?;
         let mut scales = vec![0.0f32; rows * groups];
         let mut zeros = vec![0u8; rows * groups];
         let mut values = vec![0u8; rows * cols];
-        let packed_zeros = words("qzeros", &[groups, rows / 8])?;
+        let packed_zeros = words("qzeros", &[groups, rows / per_word])?;
         let mut column_groups = None;
         match format.packing {
             Packing::Awq => {
@@ -364,19 +378,23 @@ impl SafeTensors {
                 }
             }
             Packing::Gptq { zero_offset } => {
-                let packed = words("qweight", &[cols / 8, rows])?;
+                let packed = words("qweight", &[cols / per_word, rows])?;
                 in_parallel(&mut values, cols, |row, out| {
-                    for (w, eight) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    for (w, some) in out.chunks_exact_mut(per_word).enumerate() {
                         let word = packed[w * rows + row];
-                        for (k, value) in eight.iter_mut().enumerate() {
-                            *value = nibble(word, k);
+                        for (k, value) in some.iter_mut().enumerate() {
+                            *value = field(word, k);
                         }
                     }
                 });
                 for g in 0..groups {
                     for row in 0..rows {
-                        let word = packed_zeros[g * (rows / 8) + row / 8];
-                        zeros[row * groups + g] = nibble(word, row % 8) + zero_offset;
+                        let word = packed_zeros[g * (rows / per_word) + row / per_word];
+                        zeros[row * groups + g] = field(word, row % per_word)
+                            .checked_add(zero_offset)
+                            .with_context(|| {
+                                format!("{prefix}.qzeros has a zero point too large")
+                            })?;
                         scales[row * groups + g] = stored_scales[g * rows + row];
                     }
                 }
