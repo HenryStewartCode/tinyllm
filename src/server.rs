@@ -243,14 +243,14 @@ fn parse_body<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
 // ---------------------------------------------------------------------------------------------
 
 /// A value that may be given as one item or a list of them.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(untagged)]
 enum OneOrMany<T> {
     One(T),
     Many(Vec<T>),
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 struct SamplingFields {
     #[serde(alias = "max_new_tokens", alias = "max_completion_tokens")]
@@ -349,9 +349,13 @@ struct CompletionRequest {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct NativeRequest {
-    text: Option<String>,
-    input_ids: Option<Vec<u32>>,
+    text: Option<OneOrMany<String>>,
+    input_ids: Option<OneOrMany<Vec<u32>>>,
     stream: bool,
+    /// Report tokens' log-probabilities in `meta_info`: the reply's, and the prompt's from
+    /// `logprob_start_len` on if that isn't negative.
+    return_logprob: bool,
+    logprob_start_len: Option<i64>,
     sampling_params: SamplingFields,
     /// The LoRA adapter to use, by name.
     lora_path: Option<String>,
@@ -482,6 +486,7 @@ impl App {
             thinking: None,
             embed: false,
             score_tokens: Vec::new(),
+            score_logprobs: false,
             multimodal: None,
         })
     }
@@ -1512,16 +1517,134 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Respons
 }
 
 /// SGLang's native API.
-async fn generate(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
-    let request: NativeRequest = parse_body(&body)?;
-    let tokens = match (&request.input_ids, &request.text) {
-        (Some(ids), _) => ids.clone(),
-        (None, Some(text)) => prepare(|| Ok(app.server.tokenizer.encode(text, true)))?,
-        (None, None) => return Err(ApiError::invalid("either text or input_ids is required")),
-    };
+/// Each of `tokens[from..]`'s log-probability given the tokens before it, as SGLang reports
+/// them: `[logprob, token, text]`, the log-probability null for a prompt's very first token.
+/// One scoring request a token, all at once: they share their prefixes in the cache.
+async fn prompt_logprobs(app: &App, tokens: &[u32], from: usize) -> Result<Vec<Value>, ApiError> {
+    let receivers: Vec<_> = (from.max(1)..tokens.len())
+        .map(|i| {
+            let params = GenerateParams {
+                score_tokens: vec![tokens[i]],
+                score_logprobs: true,
+                max_tokens: 1,
+                ..Default::default()
+            };
+            (app.start(&tokens[..i], &params, 1).pop()).expect("one was started")
+        })
+        .collect();
+    let text = |token: u32| app.server.tokenizer.decode(&[token]);
+    let mut out = Vec::new();
+    if from == 0 && !tokens.is_empty() {
+        out.push(json!([null, tokens[0], text(tokens[0])]));
+    }
+    for (mut receiver, &token) in receivers.into_iter().zip(&tokens[from.max(1)..]) {
+        let mut logprob = None;
+        while let Some(event) = receiver.recv().await {
+            match event {
+                Event::Scores(values) => logprob = values.first().copied(),
+                Event::Done { .. } => break,
+                Event::Error(message) => return Err(ApiError::invalid(message)),
+                Event::Text { .. } | Event::Embedding(_) => {}
+            }
+        }
+        let logprob = logprob.ok_or_else(|| ApiError::internal("no score came back"))?;
+        out.push(json!([logprob, token, text(token)]));
+    }
+    Ok(out)
+}
+
+/// One prompt of `/generate` without streaming: its reply and `meta_info`.
+async fn generate_one(
+    app: &App,
+    tokens: &[u32],
+    mut fields: SamplingFields,
+    return_logprob: bool,
+    logprob_start: Option<usize>,
+) -> Result<Value, ApiError> {
     if tokens.is_empty() {
         return Err(ApiError::invalid("the prompt is empty"));
     }
+    if tokens.len() >= app.context_limit() {
+        return Err(ApiError::invalid(
+            "the prompt is past this model's context limit",
+        ));
+    }
+    let start = Instant::now();
+    let id = app.next_id("gen");
+    let input_logprobs = match logprob_start.filter(|_| return_logprob) {
+        Some(from) => Some(prompt_logprobs(app, tokens, from.min(tokens.len())).await?),
+        None => None,
+    };
+    // No reply wanted (SGLang's `select` asks this way): the prompt is read, which leaves it
+    // in the cache for the requests that follow, and nothing is generated.
+    let reading = fields.max_tokens == Some(0);
+    if reading {
+        fields.max_tokens = Some(1);
+    }
+    let mut params = prepare(|| app.params(&fields, tokens.len()))?;
+    if reading {
+        params = GenerateParams {
+            score_tokens: vec![0],
+            max_tokens: 1,
+            adapter: params.adapter,
+            ..Default::default()
+        };
+    } else if return_logprob && params.logprobs.is_none() {
+        params.logprobs = Some(0);
+    }
+    let mut receiver = (app.start(tokens, &params, 1).pop()).expect("one was started");
+    let (mut text, mut output_logprobs) = (String::new(), Vec::new());
+    while let Some(event) = receiver.recv().await {
+        match event {
+            Event::Text {
+                text: piece,
+                logprobs,
+            } => {
+                text.push_str(&piece);
+                output_logprobs.extend(
+                    logprobs.iter().map(|l| {
+                        json!([l.logprob, l.token, app.server.tokenizer.decode(&[l.token])])
+                    }),
+                );
+            }
+            Event::Done { reason, usage, .. } => {
+                let mut meta = json!({
+                    "id": id,
+                    "finish_reason": { "type": finish_reason(reason) },
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": if reading { 0 } else { usage.completion_tokens },
+                    "cached_tokens": usage.cached_tokens,
+                    "e2e_latency": start.elapsed().as_secs_f64(),
+                });
+                if return_logprob {
+                    meta["input_token_logprobs"] = json!(input_logprobs.unwrap_or_default());
+                    meta["output_token_logprobs"] = json!(output_logprobs);
+                }
+                return Ok(json!({ "text": text, "meta_info": meta }));
+            }
+            Event::Embedding(_) | Event::Scores(_) => {}
+            Event::Error(message) => return Err(ApiError::invalid(message)),
+        }
+    }
+    Err(ApiError::internal("the engine stopped unexpectedly"))
+}
+
+/// SGLang's native API.
+async fn generate(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+    let request: NativeRequest = parse_body(&body)?;
+    let tokenizer = &app.server.tokenizer;
+    let (prompts, many): (Vec<Vec<u32>>, bool) = match (request.input_ids, &request.text) {
+        (Some(OneOrMany::One(ids)), _) => (vec![ids], false),
+        (Some(OneOrMany::Many(lists)), _) => (lists, true),
+        (None, Some(OneOrMany::One(text))) => {
+            (vec![prepare(|| Ok(tokenizer.encode(text, true)))?], false)
+        }
+        (None, Some(OneOrMany::Many(texts))) => (
+            prepare(|| Ok(texts.iter().map(|t| tokenizer.encode(t, true)).collect()))?,
+            true,
+        ),
+        (None, None) => return Err(ApiError::invalid("either text or input_ids is required")),
+    };
     if request.sampling_params.n.unwrap_or(1) != 1 {
         return Err(ApiError::invalid("/generate only supports n = 1 so far"));
     }
@@ -1530,6 +1653,41 @@ async fn generate(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, 
     // SGLang's defaults for this endpoint, rather than the OpenAI ones.
     fields.max_tokens = fields.max_tokens.or(Some(128));
     fields.temperature = fields.temperature.or(Some(1.0));
+    let logprob_start = request
+        .logprob_start_len
+        .and_then(|n| usize::try_from(n).ok());
+    let plain = !many && !request.return_logprob && fields.max_tokens != Some(0);
+    if !(plain && request.stream) {
+        if request.stream {
+            return Err(ApiError::invalid(
+                "/generate streams one prompt at a time, without return_logprob",
+            ));
+        }
+        let jobs = prompts.iter().map(|tokens| {
+            generate_one(
+                &app,
+                tokens,
+                fields.clone(),
+                request.return_logprob,
+                logprob_start,
+            )
+        });
+        let mut results = Vec::with_capacity(prompts.len());
+        for result in futures_util::future::join_all(jobs).await {
+            results.push(result?);
+        }
+        return Ok(json_response(
+            StatusCode::OK,
+            &match many {
+                true => Value::Array(results),
+                false => results.remove(0),
+            },
+        ));
+    }
+    let tokens = prompts.into_iter().next().expect("one prompt");
+    if tokens.is_empty() {
+        return Err(ApiError::invalid("the prompt is empty"));
+    }
     let params = prepare(|| app.params(&fields, tokens.len()))?;
     let id = app.next_id("gen");
     let start = Instant::now();

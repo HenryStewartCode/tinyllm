@@ -212,7 +212,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/jso
 | `POST /v1/messages` | Anthropic's Messages API: content blocks, `tool_use`, extended thinking, streaming events. Also `/v1/messages/count_tokens`. |
 | `POST /api/chat`, `/api/generate`, `/api/embed` | Ollama's API, streaming one JSON object per line. Also `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/embeddings`. |
 | `GET /v1/models` | |
-| `POST /generate` | SGLang's native API: `text` or `input_ids`, `sampling_params`, `stream`. |
+| `POST /generate` | SGLang's native API: `text` or `input_ids` (one or a list, answered as a list), `sampling_params` (`max_new_tokens: 0` just reads the prompt), `stream`, and `return_logprob` with `logprob_start_len` for the prompt's own tokens' log-probabilities. Enough for SGLang's frontend language to use tinyllm as its backend. |
 | `POST /tokenize`, `/detokenize` | Token ids for text and back (also under `/v1`). |
 | `GET /metrics` | Throughput, queue length and cache use, in Prometheus format. |
 | `GET /health`, `/health_generate`, `/get_model_info`, `/get_server_info` | `/health_generate` checks that a token can actually be generated. |
@@ -1031,6 +1031,10 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   CPU, and on the GPU in 16 bits as closely as `transformers`' own 16-bit mode).
 - **Reranking:** Qwen3-Reranker-0.6B's scores through `/v1/rerank` are the same as its model
   card's code with `transformers` gives, to six decimal places.
+- **SGLang's frontend language:** `scripts/sgl_frontend_test.py` runs a program in it, with
+  `sglang` 0.5.10's Python package, against a tinyllm server (Qwen2.5-0.5B on the Apple GPU):
+  `gen` in a chat, `select` among three choices (which scores each choice's tokens), `gen` held
+  to a regex, `fork` and `join`, streaming, and `run_batch`.
 - **Classification:** `scripts/classify_test.py` gives SmolLM2-135M a random three-label head;
   the served scores are the head times the `/v1/embeddings` vector (to 6e-7), and the
   probabilities and labels follow from them, and with `transformers` installed its sequence
@@ -1157,7 +1161,7 @@ speed is level on those models; what's missing is breadth.
 | Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head; no real reward model run yet) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |
-| The SGL frontend language (`gen`, `select`, `fork`) | yes | **no** |
+| The SGL frontend language (`gen`, `select`, `fork`) | yes | yes, as a backend for it: SGLang's own Python package runs its programs against a tinyllm server (`sgl.RuntimeEndpoint`). tinyllm has no frontend package of its own |
 
 Biggest gaps first, the plan is: the experts' matmul for DeepSeek and other mixtures of experts
 (DeepSeek-V2-Lite 1.2x behind SGLang at one request and 1.4x at 256 on an H100, 1.6-2x decoding

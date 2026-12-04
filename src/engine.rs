@@ -218,6 +218,9 @@ pub struct GenerateParams {
     /// Instead of generating, send the scores (logits) of these tokens for what follows the
     /// prompt (see [`Event::Scores`]), as a reranker judging "yes" or "no" uses them.
     pub score_tokens: Vec<u32>,
+    /// With `score_tokens`: send their log-probabilities (the scores less the log of the sum of
+    /// every token's exponential), not the scores themselves.
+    pub score_logprobs: bool,
     /// For a prompt with images: what goes with its tokens (see [`Multimodal`]).
     pub multimodal: Option<Arc<Multimodal>>,
 }
@@ -278,6 +281,7 @@ impl Default for GenerateParams {
             strip_leading_space: false,
             adapter: 0,
             score_tokens: Vec::new(),
+            score_logprobs: false,
             multimodal: None,
             logprobs: None,
             grammar: None,
@@ -1355,9 +1359,22 @@ impl Engine {
                     (false, _) if !seq.params.score_tokens.is_empty() => {
                         let row = seq.logits_row.expect("checked above");
                         let scores = match self.backend.logits(row) {
-                            Logits::All(all) => (seq.params.score_tokens.iter())
-                                .map(|&t| all[t as usize])
-                                .collect(),
+                            Logits::All(all) => {
+                                // The log of the sum of the exponentials, less the largest
+                                // score first so that nothing overflows.
+                                let shift = match seq.params.score_logprobs {
+                                    true => {
+                                        let max = all.iter().copied().fold(f32::MIN, f32::max);
+                                        let sum: f64 =
+                                            all.iter().map(|&l| ((l - max) as f64).exp()).sum();
+                                        max as f64 + sum.ln()
+                                    }
+                                    false => 0.0,
+                                };
+                                (seq.params.score_tokens.iter())
+                                    .map(|&t| (all[t as usize] as f64 - shift) as f32)
+                                    .collect()
+                            }
                             Logits::Candidates(_) => unreachable!("scores need all the logits"),
                         };
                         let _ = seq.events.send(Event::Scores(scores));
