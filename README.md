@@ -970,8 +970,11 @@ What a profile of this card says about those two gaps:
   1.4x behind on a card that isn't held back by its power limit. The two running sums per output
   aren't the reason: the same kernel with one sum and no ranges reaches 107-115. Keeping the
   totals in shared memory for 64 x 64 outputs a warp (one block a multiprocessor) reached 89;
-  two stages, 64-column K steps, 256-row blocks and more blocks for narrow matrices changed
-  nothing. The loss is in the loop every variant shares, and is what is left to find.
+  two stages, 64-column K steps, 256-row blocks, more blocks for narrow matrices, and reading
+  each K block's fragments while the one before is multiplied changed nothing. Both kernels hold
+  the card at its 200 W; cuBLAS does so with the clock at 2,340 MHz and `tinyllm_linear` at
+  2,085, so it spends less energy on everything that isn't a tensor-core multiply. Where is
+  what is left to find.
 
 What's left for one stream is the dozen small kernels between a layer's matmuls (about 0.6 of
 2.8 ms a token), and for prompts `tinyllm_linear`'s gap to cuBLAS; the attention kernel itself
