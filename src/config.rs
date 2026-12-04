@@ -453,8 +453,9 @@ impl Config {
                 Some("awq" | "gptq") => {
                     crate::safetensors::Int4Format::from_config(quantization)?;
                 }
-                // GPT-OSS's experts, which the loaders recognize by their tensors.
-                Some("mxfp4") => {}
+                // GPT-OSS's experts, which the loaders recognize by their tensors, as they do
+                // bitsandbytes' weights.
+                Some("mxfp4" | "bitsandbytes") => {}
                 method => bail!(
                     "{} quantization isn't supported yet (FP8 checkpoints with 128x128 blocks, \
                      4-bit AWQ and 4- and 8-bit GPTQ ones, are)",

@@ -452,6 +452,9 @@ impl SafeTensors {
                 })
                 .collect());
         }
+        if let Some(values) = self.load_bitsandbytes(name, shape)? {
+            return Ok(values);
+        }
         let (bytes, dtype) = self.read(name, shape)?;
         let halves = || halves(&bytes);
         Ok(match dtype {
@@ -463,8 +466,122 @@ impl SafeTensors {
                 .collect(),
             "BF16" => halves().map(bf16_to_f32).collect(),
             "F16" => halves().map(f16_to_f32).collect(),
-            _ => unreachable!(),
+            other => bail!("tensor {name}: {other} values aren't weights"),
         })
+    }
+
+    /// Whether weight `name` is stored as bitsandbytes stores them, in 4 or 8 bits.
+    fn is_bitsandbytes(&self, name: &str) -> bool {
+        let scales = name
+            .strip_suffix(".weight")
+            .map(|prefix| format!("{prefix}.SCB"));
+        self.tensors.contains_key(&format!("{name}.quant_map"))
+            || scales.is_some_and(|scales| self.tensors.contains_key(&scales))
+    }
+
+    /// A `[rows, cols]` weight that bitsandbytes quantized, multiplied out, or `None` if `name`
+    /// isn't one.
+    ///
+    /// In 4 bits (`load_in_4bit`), `name` holds two values a byte, the first in the high half:
+    /// each an index into the 16 levels of `name.quant_map` (NF4's or FP4's), times its block
+    /// of 64's largest magnitude from `name.absmax`. With double quantization those are bytes
+    /// themselves: indices into `name.nested_quant_map`, times `name.nested_absmax` for each
+    /// 256 of them, plus the offset in the JSON of `name.quant_state.bitsandbytes__*`.
+    ///
+    /// In 8 bits (`load_in_8bit`), `name` holds signed bytes, and each row's largest magnitude
+    /// is in `SCB`: a weight is its byte times that over 127.
+    fn load_bitsandbytes(&self, name: &str, shape: &[usize]) -> Result<Option<Vec<f32>>> {
+        if !self.is_bitsandbytes(name) {
+            return Ok(None);
+        }
+        ensure!(
+            shape.len() == 2,
+            "{name}: quantized weights only for matrices"
+        );
+        let (rows, cols) = (shape[0], shape[1]);
+        let stored = |name: &str| -> Result<(Vec<u8>, &str)> {
+            let shape = self
+                .shape(name)
+                .with_context(|| format!("no {name}"))?
+                .to_vec();
+            self.read(name, &shape)
+        };
+        let floats = |name: &str| -> Result<Vec<f32>> {
+            let (bytes, dtype) = stored(name)?;
+            ensure!(
+                dtype == "F32",
+                "{name} should be 32-bit floats, not {dtype}"
+            );
+            Ok((bytes.as_chunks::<4>().0.iter())
+                .map(|&b| f32::from_le_bytes(b))
+                .collect())
+        };
+        let (bytes, dtype) = stored(name)?;
+        if !self.tensors.contains_key(&format!("{name}.quant_map")) {
+            let prefix = name
+                .strip_suffix(".weight")
+                .expect("checked by is_bitsandbytes");
+            let scales = floats(&format!("{prefix}.SCB"))?;
+            ensure!(
+                dtype == "I8" && bytes.len() == rows * cols && scales.len() == rows,
+                "{name}: not an 8-bit weight of {rows} x {cols}"
+            );
+            return Ok(Some(
+                (bytes.iter().enumerate())
+                    .map(|(i, &b)| (b as i8) as f32 * scales[i / cols] / 127.0)
+                    .collect(),
+            ));
+        }
+        ensure!(
+            dtype == "U8" && bytes.len() * 2 == rows * cols,
+            "{name}: not a 4-bit weight of {rows} x {cols}"
+        );
+        let levels = floats(&format!("{name}.quant_map"))?;
+        ensure!(levels.len() == 16, "{name}.quant_map should have 16 levels");
+        let state_name = (self.tensors.keys())
+            .find(|key| key.starts_with(&format!("{name}.quant_state.bitsandbytes__")))
+            .with_context(|| format!("{name} has no quant_state"))?;
+        let state: serde_json::Value = serde_json::from_slice(&stored(state_name)?.0)
+            .with_context(|| format!("{state_name} isn't JSON"))?;
+        let block = state["blocksize"].as_u64().unwrap_or(64) as usize;
+        let (absmax_bytes, absmax_dtype) = stored(&format!("{name}.absmax"))?;
+        let absmax: Vec<f32> = match absmax_dtype {
+            "F32" => (absmax_bytes.as_chunks::<4>().0.iter())
+                .map(|&b| f32::from_le_bytes(b))
+                .collect(),
+            "U8" => {
+                let nested_levels = floats(&format!("{name}.nested_quant_map"))?;
+                let nested_absmax = floats(&format!("{name}.nested_absmax"))?;
+                let nested_block = state["nested_blocksize"].as_u64().unwrap_or(256) as usize;
+                let offset = state["nested_offset"].as_f64().unwrap_or(0.0) as f32;
+                ensure!(
+                    nested_levels.len() == 256
+                        && nested_absmax.len() == absmax_bytes.len().div_ceil(nested_block),
+                    "{name}: its nested quantization doesn't fit its {} blocks",
+                    absmax_bytes.len()
+                );
+                (absmax_bytes.iter().enumerate())
+                    .map(|(i, &code)| {
+                        nested_levels[code as usize] * nested_absmax[i / nested_block] + offset
+                    })
+                    .collect()
+            }
+            other => bail!("{name}.absmax: unsupported dtype {other}"),
+        };
+        ensure!(
+            absmax.len() == (rows * cols).div_ceil(block),
+            "{name}: {} blocks' scales for {rows} x {cols} values",
+            absmax.len()
+        );
+        Ok(Some(
+            (0..rows * cols)
+                .map(|i| {
+                    let byte = bytes[i / 2];
+                    let code = if i % 2 == 0 { byte >> 4 } else { byte & 0xF };
+                    levels[code as usize] * absmax[i / block]
+                })
+                .collect(),
+        ))
     }
 
     /// For a `[rows, cols]` weight stored as 8-bit floats (e4m3, as in Qwen's and DeepSeek's FP8
@@ -490,7 +607,9 @@ impl SafeTensors {
     /// Read tensor `name` as bfloat16. Tensors stored that way come through exactly; others are
     /// rounded.
     pub fn load_bf16(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>> {
-        if matches!(self.dtype(name), Some("F8_E4M3" | "INT4" | "INT8")) {
+        if matches!(self.dtype(name), Some("F8_E4M3" | "INT4" | "INT8"))
+            || self.is_bitsandbytes(name)
+        {
             return Ok(self
                 .load(name, shape)?
                 .into_iter()

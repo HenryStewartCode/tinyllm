@@ -93,6 +93,9 @@ weights, faster generation:
   model's full size (a 4-bit 7B file becomes 28 GB). Llama-style dense models (`llama`, `qwen2`
   and `qwen3` architectures) with byte-level BPE tokenizers, in F32, F16, BF16, Q8_0, Q4_0,
   Q4_1, Q5_0, Q5_1 and the K types Q2_K to Q6_K.
+- **bitsandbytes checkpoints** (a model saved after `load_in_4bit` or `load_in_8bit`): NF4 and
+  FP4 with or without double quantization, and 8-bit, multiplied out into ordinary weights
+  when loaded, on every backend.
 - **8-bit GPTQ checkpoints** (such as `Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int8`) load too, unpacked
   into ordinary weights on every backend (16-bit on the NVIDIA GPU, so not exactly).
 - **`--quantization int8`** stores each layer's weights in one byte, with a scale for every 128
@@ -1054,6 +1057,13 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   can quantize to): the rebuilt tokenizer gives the original's tokens, and the logits are the
   same numbers as from the weights unpacked by the package. No file from llama.cpp's converter
   or quantizer has been read, so its K-type files are covered by the block check alone.
+- **bitsandbytes:** `scripts/compare_bnb.py` has `transformers` and `bitsandbytes` quantize and
+  save a model as NF4, NF4 with double quantization, FP4 and 8-bit, and compares tinyllm on
+  each checkpoint with the quantized model itself (for 8-bit, with the stored weights
+  multiplied out, since bitsandbytes rounds its inputs to 8 bits too). SmolLM2-135M and
+  Qwen2.5-0.5B: logits within 6e-4 on the CPU and the Apple GPU, the most likely token the same
+  at every position, and Qwen's 16 greedy tokens the same (SmolLM2's part ways after 10 in two
+  of the four, at a near-tie). Not run on an NVIDIA GPU.
 - **Cross-encoders:** `scripts/compare_reranker.py` compares the pairs' tokens and scores with
   `transformers` on seven pairs (short, cut at 512 tokens, accented, Chinese, symbols and URLs,
   stray whitespace): on `cross-encoder/ms-marco-MiniLM-L6-v2` and `BAAI/bge-reranker-base` the
@@ -1176,7 +1186,7 @@ speed is level on those models; what's missing is breadth.
 | GPU execution | yes | **one NVIDIA GPU**, or an Apple GPU through Metal; no AMD. Level for one stream, faster under load: see [Performance](#performance) |
 | Reusable compiled batches (CUDA graphs) | yes | yes, for batches of up to 64 |
 | Scheduling overlapped with the GPU's work | yes | not needed so far: scheduling, sampling and streaming take 0–3% of each step with up to 256 requests at once (Qwen2.5-0.5B on the RTX 2000 Ada), and the GPU is busy 96% of the time. `/metrics` shows the split as `tinyllm_forward_seconds_total` |
-| Quantized weights | yes: FP8, INT8, AWQ, GPTQ, GGUF, bitsandbytes, MXFP4 and more | FP8, 4-bit AWQ/GPTQ and 8-bit GPTQ checkpoints, GGUF files (unpacked to full size), 8-bit integers, and GPT-OSS's MXFP4 experts, on the NVIDIA GPU (the CPU and Apple GPU unpack quantized checkpoints); bfloat16 weights stay 16-bit on the CPU. **No bitsandbytes; GGUF only for Llama-style models with byte-level BPE tokenizers, and no file made by llama.cpp itself has been tried** |
+| Quantized weights | yes: FP8, INT8, AWQ, GPTQ, GGUF, bitsandbytes, MXFP4 and more | FP8, 4-bit AWQ/GPTQ and 8-bit GPTQ checkpoints, GGUF files (unpacked to full size), 8-bit integers, and GPT-OSS's MXFP4 experts, on the NVIDIA GPU (the CPU and Apple GPU unpack quantized checkpoints); bfloat16 weights stay 16-bit on the CPU. bitsandbytes checkpoints (4- and 8-bit, unpacked). **GGUF only for Llama-style models with byte-level BPE tokenizers, and no file made by llama.cpp itself has been tried** |
 | Tool calling, with `tool_choice` and strict schemas | yes, with parsers for many model families | yes, for the families that run here: Qwen and Hermes, Mistral, Llama 3, and GPT-OSS's harmony messages |
 | Reasoning parsers, thinking budgets | yes, for many families | yes, for `<think>` models (Qwen3, SmolLM3, DeepSeek-R1 and others) and GPT-OSS's harmony channels (budgets for `<think>` models only) |
 | Speculative decoding | yes: EAGLE (with draft trees), MTP, draft models, n-grams | EAGLE-3 heads, draft models and n-grams, with replies exactly as without it; EAGLE-3 accepts as many tokens a step as SGLang's with the same head. EAGLE-3 draft trees as branches off the main guesses and off each other (`--speculative-eagle-topk`). **No MTP** |
