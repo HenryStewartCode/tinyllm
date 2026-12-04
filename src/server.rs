@@ -86,6 +86,8 @@ pub struct Server {
     pub config: Arc<crate::config::Config>,
     /// For a vision-language model, how to read the images that come with prompts.
     pub images: Option<crate::vision::ImageInput>,
+    /// The model's classification head, if it has one: for `/v1/classify` and `/classify`.
+    pub classifier: Option<Classifier>,
 }
 
 struct App {
@@ -134,6 +136,8 @@ pub fn serve(server: Server, address: &str) -> Result<()> {
         .route("/flush_cache", post(flush_cache))
         .route("/v1/rerank", post(rerank))
         .route("/rerank", post(rerank))
+        .route("/v1/classify", post(classify))
+        .route("/classify", post(classify_native))
         .route("/load_lora_adapter", post(load_lora_adapter))
         .route("/unload_lora_adapter", post(unload_lora_adapter))
         .route("/health_generate", get(health_generate))
@@ -1852,6 +1856,31 @@ async fn embed(
     prompts: &[Vec<u32>],
     dimensions: Option<usize>,
 ) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
+    let (mut vectors, tokens) = hidden_states(app, prompts).await?;
+    for vector in &mut vectors {
+        if let Some(dimensions) = dimensions {
+            if dimensions == 0 || dimensions > vector.len() {
+                return Err(ApiError::invalid(format!(
+                    "dimensions must be between 1 and {}",
+                    vector.len()
+                )));
+            }
+            vector.truncate(dimensions);
+        }
+        let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if length > 0.0 {
+            vector.iter_mut().for_each(|v| *v /= length);
+        }
+    }
+    Ok((vectors, tokens))
+}
+
+/// The final hidden state of each prompt's last token, and how many tokens the prompts took.
+/// They run as one batch.
+async fn hidden_states(
+    app: &App,
+    prompts: &[Vec<u32>],
+) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
     let limit = app.context_limit();
     let mut receivers = Vec::with_capacity(prompts.len());
     for tokens in prompts {
@@ -1895,21 +1924,7 @@ async fn embed(
                 Event::Text { .. } | Event::Scores(_) => {}
             }
         }
-        let mut vector = vector.ok_or_else(|| ApiError::internal("no embedding came back"))?;
-        if let Some(dimensions) = dimensions {
-            if dimensions == 0 || dimensions > vector.len() {
-                return Err(ApiError::invalid(format!(
-                    "dimensions must be between 1 and {}",
-                    vector.len()
-                )));
-            }
-            vector.truncate(dimensions);
-        }
-        let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if length > 0.0 {
-            vector.iter_mut().for_each(|v| *v /= length);
-        }
-        vectors.push(vector);
+        vectors.push(vector.ok_or_else(|| ApiError::internal("no embedding came back"))?);
     }
     Ok((vectors, tokens))
 }
@@ -1982,6 +1997,160 @@ async fn embeddings(State(app): State<Arc<App>>, body: Bytes) -> Result<Response
             "model": app.server.model_name,
             "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
         }),
+    ))
+}
+
+/// A classification head (`score.weight` in the checkpoint, as transformers'
+/// `...ForSequenceClassification` saves it for decoders): a score for each label from the final
+/// hidden state of a text's last token. Reward models are these with one label.
+pub struct Classifier {
+    /// `[labels, dim]`.
+    weight: Vec<f32>,
+    bias: Option<Vec<f32>>,
+    labels: Vec<String>,
+}
+
+impl Classifier {
+    /// The checkpoint's head, if it has one, with the labels' names from `config.json`'s
+    /// `id2label` (`LABEL_0` and so on without it).
+    pub fn load(dir: &std::path::Path, dim: usize) -> anyhow::Result<Option<Self>> {
+        let st = crate::safetensors::SafeTensors::open(dir)?;
+        let Some(&[count, width]) = st.shape("score.weight") else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            width == dim && count > 0,
+            "score.weight is {count} x {width}, for a model {dim} wide"
+        );
+        let bias = match st.contains("score.bias") {
+            true => Some(st.load("score.bias", &[count])?),
+            false => None,
+        };
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+        let labels = (0..count)
+            .map(|i| match config["id2label"][i.to_string()].as_str() {
+                Some(name) => name.to_string(),
+                None => format!("LABEL_{i}"),
+            })
+            .collect();
+        Ok(Some(Self {
+            weight: st.load("score.weight", &[count, width])?,
+            bias,
+            labels,
+        }))
+    }
+
+    /// Each label's score for a hidden state.
+    fn scores(&self, hidden: &[f32]) -> Vec<f32> {
+        self.weight
+            .chunks_exact(hidden.len())
+            .enumerate()
+            .map(|(label, row)| {
+                let dot: f32 = row.iter().zip(hidden).map(|(w, h)| w * h).sum();
+                dot + self.bias.as_ref().map_or(0.0, |bias| bias[label])
+            })
+            .collect()
+    }
+}
+
+/// The texts or token lists of a classification request, as tokens.
+fn classify_inputs(app: &App, request: &Value) -> Result<Vec<Vec<u32>>, ApiError> {
+    let tokenizer = &app.server.tokenizer;
+    let input = ["input", "text", "input_ids"]
+        .iter()
+        .find_map(|key| request.get(key).filter(|v| !v.is_null()))
+        .ok_or_else(|| ApiError::invalid("give the text to classify as `input` or `text`"))?;
+    let input: EmbeddingInput = serde_json::from_value(input.clone())
+        .map_err(|_| ApiError::invalid("the input must be a string, strings or token ids"))?;
+    let prompts: Vec<Vec<u32>> = prepare(|| {
+        Ok(match &input {
+            EmbeddingInput::Text(text) => vec![tokenizer.encode(text, true)],
+            EmbeddingInput::Texts(texts) => {
+                texts.iter().map(|t| tokenizer.encode(t, true)).collect()
+            }
+            EmbeddingInput::Tokens(tokens) => vec![tokens.clone()],
+            EmbeddingInput::TokenLists(lists) => lists.clone(),
+        })
+    })?;
+    match prompts.is_empty() {
+        true => Err(ApiError::invalid("input must not be empty")),
+        false => Ok(prompts),
+    }
+}
+
+/// Each prompt's scores from the model's classification head, and the tokens they took.
+async fn classify_scores(
+    app: &App,
+    prompts: &[Vec<u32>],
+) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
+    let classifier = (app.server.classifier.as_ref())
+        .ok_or_else(|| ApiError::invalid("this model has no classification head"))?;
+    let (hidden, tokens) = hidden_states(app, prompts).await?;
+    Ok((
+        hidden.iter().map(|h| classifier.scores(h)).collect(),
+        tokens,
+    ))
+}
+
+/// `/v1/classify`: each input's most likely label and every label's probability.
+async fn classify(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+    let request: Value = parse_body(&body)?;
+    let prompts = classify_inputs(&app, &request)?;
+    let (scores, tokens) = classify_scores(&app, &prompts).await?;
+    let labels = &app.server.classifier.as_ref().expect("checked").labels;
+    let data: Vec<Value> = scores
+        .iter()
+        .enumerate()
+        .map(|(index, scores)| {
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f32 = weights.iter().sum();
+            let probs: Vec<f32> = weights.iter().map(|w| w / total).collect();
+            let best = (0..scores.len())
+                .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+                .expect("a head has a label");
+            json!({ "index": index, "label": labels[best], "probs": probs,
+                    "num_classes": scores.len() })
+        })
+        .collect();
+    let id = app.next_id.fetch_add(1, Relaxed);
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "id": format!("classify-{id}"),
+            "object": "list",
+            "created": unix_time(),
+            "model": app.server.model_name,
+            "data": data,
+            "usage": { "prompt_tokens": tokens, "total_tokens": tokens, "completion_tokens": 0 },
+        }),
+    ))
+}
+
+/// SGLang's native `/classify`: each input's raw scores as `embedding`, which for a reward
+/// model is its one reward. One object for one text, a list for several.
+async fn classify_native(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+    let request: Value = parse_body(&body)?;
+    let prompts = classify_inputs(&app, &request)?;
+    let (scores, _) = classify_scores(&app, &prompts).await?;
+    let single = ["input", "text", "input_ids"]
+        .iter()
+        .find_map(|key| request.get(key).filter(|v| !v.is_null()))
+        .is_some_and(|v| v.is_string() || v.get(0).is_some_and(Value::is_number));
+    let mut results: Vec<Value> = scores
+        .iter()
+        .zip(&prompts)
+        .map(|(scores, prompt)| {
+            json!({ "embedding": scores, "meta_info": { "prompt_tokens": prompt.len() } })
+        })
+        .collect();
+    Ok(json_response(
+        StatusCode::OK,
+        &match single {
+            true => results.remove(0),
+            false => Value::Array(results),
+        },
     ))
 }
 

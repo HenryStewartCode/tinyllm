@@ -201,6 +201,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/jso
 | `POST /v1/chat/completions` | Runs the model's own chat template. Streaming, `n`, logprobs, tool calls, `reasoning_content`. |
 | `POST /v1/completions` | Text or token prompts, one or many. Streaming, `n`, logprobs, `echo`. |
 | `POST /v1/embeddings` | Text or token inputs, `dimensions`, `encoding_format: "base64"`. |
+| `POST /v1/classify`, `POST /classify` | For a model with a classification head: `input` or `text` (strings or token ids); labels with probabilities, or SGLang's raw scores. |
 | `POST /v1/rerank`, `POST /rerank` | `query`, `documents`, `top_n`, `return_documents`, `instruction`: documents ranked by relevance, as Cohere's and Jina's APIs return them. |
 | `POST /v1/messages` | Anthropic's Messages API: content blocks, `tool_use`, extended thinking, streaming events. Also `/v1/messages/count_tokens`. |
 | `POST /api/chat`, `/api/generate`, `/api/embed` | Ollama's API, streaming one JSON object per line. Also `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/embeddings`. |
@@ -426,6 +427,20 @@ and the score is the chance of "yes" against "no", from the model's scores for t
 tinyllm -m models/Qwen3-Reranker-0.6B --serve
 curl http://127.0.0.1:8000/v1/rerank -H 'Content-Type: application/json' \
   -d '{"query": "What is the capital of China?", "documents": ["The capital of China is Beijing.", "Gravity attracts bodies."]}'
+```
+
+### Classification and reward models
+
+A checkpoint with a classification head on a decoder (`score.weight`, as `transformers`'
+`...ForSequenceClassification` saves it: reward models such as Skywork-Reward-Llama are these
+with one label) is served through `/v1/classify`, which gives each input's label and every
+label's probability, and SGLang's `/classify`, which gives the raw scores as `embedding` (a
+reward model's one score is its reward). The head reads the final hidden state of the last
+token; the labels' names come from `config.json`'s `id2label`. Texts go in as they are, so a
+conversation is sent already written out with the model's chat template.
+
+```bash
+curl http://127.0.0.1:8000/classify -H 'Content-Type: application/json' -d '{"text": "..."}'
 ```
 
 ### Speculative decoding
@@ -968,6 +983,10 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   CPU, and on the GPU in 16 bits as closely as `transformers`' own 16-bit mode).
 - **Reranking:** Qwen3-Reranker-0.6B's scores through `/v1/rerank` are the same as its model
   card's code with `transformers` gives, to six decimal places.
+- **Classification:** `scripts/classify_test.py` gives SmolLM2-135M a random three-label head;
+  the served scores are the head times the `/v1/embeddings` vector (to 6e-7), and the
+  probabilities and labels follow from them. No real reward model has been compared with
+  `transformers` yet.
 - **DeepSeek:** random-weight V2 (group-limited softmax routing) and V3 (query latent, sigmoid
   routing with a correction, YaRN with `mscale`) models match `transformers` to within 4.8e-7 on
   the CPU, and on the NVIDIA GPU in 16 bits as closely as `transformers`' own 16-bit mode; so do
@@ -1086,7 +1105,7 @@ speed is level on those models; what's missing is breadth.
 | Embedding models | yes | yes, with last-token pooling |
 | Rerank models | yes | yes, rerankers that judge with "yes" and "no" (Qwen3-Reranker); **no** cross-encoders with classification heads (BERT-style) |
 | Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data. **No URL fetching, no video, no other vision models** |
-| Reward models | yes | **no** |
+| Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (not yet compared with `transformers` on a real reward model) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |
 | The SGL frontend language (`gen`, `select`, `fork`) | yes | **no** |

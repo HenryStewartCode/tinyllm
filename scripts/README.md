@@ -34,6 +34,7 @@ laptops slow their GPU as it warms, so timings there are best taken from a cool 
 | `compare_devices.py HARNESS MODEL_DIR [DEVICE [REFERENCE]]` | One backend against another (by default the Apple GPU against the CPU) on a real checkpoint: logits at every position and greedy generations. Needs only `numpy`. |
 | `compare_model.py`, `compare_bf16.py` | Older versions of the same, holding both references on the GPU. |
 | `compare_text.py HARNESS MODEL_DIR` | Tokenizer (ids and decoding of tricky strings) and chat template (text and ids) against `transformers`. |
+| `classify_test.py TINYLLM MODEL_DIR OUT_DIR [PORT]` | `/classify` and `/v1/classify` on a copy of a model given a random classification head: scores against the head times its embeddings, probabilities and labels. Needs only `numpy`. |
 | `reasoning_test.py BASE_URL` | A reasoning model through the server: `reasoning_content`, streaming, `enable_thinking`, thinking budgets, structured output and tool calls after the thinking. |
 | `serve_test.py BASE_URL CHECK` | Server behaviour: determinism, structured output, the prefix cache, cancellation. |
 | `tools_test.py`, `tools_forced.py`, `tools_schemas.py`, `tools_diff.py` | Tool calling through the official `openai` client, compared with SGLang. |

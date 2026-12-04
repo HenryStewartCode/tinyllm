@@ -555,6 +555,7 @@ fn main() -> Result<()> {
                 adapters: std::sync::RwLock::new(Adapters::new(adapter_names)),
                 config: Arc::new(config.clone()),
                 images: tinyllm::vision::ImageInput::load(args.model(), &config)?,
+                classifier: tinyllm::server::Classifier::load(args.model(), config.hidden_size)?,
             },
             &format!("{}:{}", args.host, args.port),
         );
