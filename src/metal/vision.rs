@@ -310,8 +310,10 @@ impl MetalBackend {
                         scale: 1.0 / (head_dim as f32).sqrt(),
                         softcap: 0.0,
                         window: u32::MAX,
+                        has_sinks: 0,
                     },
                 );
+                e.set_buffer(8, lens, 0);
                 e.set_threadgroup_memory(0, ATT_SIMDS * (head_dim as usize + 2) * 4);
                 e.dispatch([heads as usize, n], ATT_SIMDS * SIMD);
                 self.matmul(e, &block.proj, &attended, &x, n, true);
@@ -325,6 +327,8 @@ impl MetalBackend {
                     &GatedArgs {
                         hidden: inner as u32,
                         gelu: 0,
+                        limit: 0.0,
+                        alpha: 0.0,
                     },
                 );
                 let threads = threads(&k.gated, ROW_THREADS);

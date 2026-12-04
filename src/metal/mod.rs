@@ -12,14 +12,14 @@ mod vision;
 
 use crate::backend::{Backend, LoadedModel, Logits};
 use crate::config::{
-    Activation, Architecture, Config, ExpertNaming, Experts as ConfigExperts, LatentAttention,
-    Routing,
+    Activation, Architecture, ClampedGlu, Config, ExpertNaming, Experts as ConfigExperts,
+    LatentAttention, Routing,
 };
 use crate::lora::{LoraAdapter, LoraPair, Module};
-use crate::model::{LogitUse, Row, rope_positions};
+use crate::model::{LogitUse, Row, gpt_oss_expert_tensors, rope_positions};
 use crate::pool::Pool;
 use crate::safetensors::SafeTensors;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use api::{Buffer, Device, Encoder, Library, Pipeline};
 use std::cell::Cell;
 use std::path::Path;
@@ -180,6 +180,7 @@ struct AttnArgs {
     scale: f32,
     softcap: f32,
     window: u32,
+    has_sinks: u32,
 }
 
 #[repr(C)]
@@ -187,6 +188,8 @@ struct AttnArgs {
 struct GatedArgs {
     hidden: u32,
     gelu: u32,
+    limit: f32,
+    alpha: f32,
 }
 
 #[repr(C)]
@@ -370,6 +373,8 @@ struct Layer {
     rope_table: usize,
     /// How many tokens it can see.
     window: usize,
+    /// Each head's attention sink (GPT-OSS).
+    sinks: Option<Buffer>,
     /// DeepSeek's latent attention, which uses `qkv` for the projections of the layer's input.
     latent: Option<LatentLayer>,
 }
@@ -740,6 +745,61 @@ impl Loader<'_> {
         ))
     }
 
+    /// GPT-OSS's experts, stacked as the others' are: each expert's gate rows, then its up rows
+    /// (the checkpoint alternates them), and each expert's down projection, with their biases.
+    fn gpt_oss_experts(
+        &self,
+        p: &str,
+        spec: &ConfigExperts,
+        dim: usize,
+    ) -> Result<(Matrix, Matrix)> {
+        let (count, h) = (spec.count, spec.hidden);
+        let t = gpt_oss_expert_tensors(self.st, p, count, h, dim)?;
+        let bf16 = !t.gate_up_half.is_empty();
+        let order: Vec<usize> = (0..count)
+            .flat_map(|e| {
+                (0..2).flat_map(move |parity| (0..h).map(move |i| e * 2 * h + 2 * i + parity))
+            })
+            .collect();
+        fn pick<T: Copy>(values: &[T], order: &[usize], cols: usize) -> Vec<T> {
+            order
+                .iter()
+                .flat_map(|&r| values[r * cols..(r + 1) * cols].iter().copied())
+                .collect()
+        }
+        let (gate_up, down) = match bf16 {
+            true => (
+                self.upload(&pick(&t.gate_up_half, &order, dim))?,
+                self.upload(&t.down_half)?,
+            ),
+            false => (
+                self.upload(&pick(&t.gate_up_full, &order, dim))?,
+                self.upload(&t.down_full)?,
+            ),
+        };
+        let gate_up_bias: Vec<f32> = order.iter().map(|&r| t.gate_up_bias[r]).collect();
+        self.params
+            .set(self.params.get() + count * (2 * h * dim + dim * h + 2 * h + dim));
+        Ok((
+            Matrix {
+                data: gate_up,
+                bf16,
+                rows: 2 * h,
+                cols: dim,
+                bias: Some(self.upload(&gate_up_bias)?),
+                scale: 1.0,
+            },
+            Matrix {
+                data: down,
+                bf16,
+                rows: dim,
+                cols: h,
+                bias: Some(self.upload(&t.down_bias)?),
+                scale: 1.0,
+            },
+        ))
+    }
+
     /// A layer's mixture of experts, with layer prefix `p` (see [`Experts`]).
     fn experts(&self, p: &str, spec: &ConfigExperts, dim: usize, scale: f32) -> Result<Experts> {
         let (count, h) = (spec.count, spec.hidden);
@@ -747,9 +807,20 @@ impl Loader<'_> {
             ExpertNaming::Qwen | ExpertNaming::DeepSeek => format!("{p}.mlp.gate"),
             ExpertNaming::Mixtral => format!("{p}.block_sparse_moe.gate"),
             ExpertNaming::Granite => format!("{p}.block_sparse_moe.router.layer"),
-            ExpertNaming::GptOss => bail!("GPT-OSS's experts don't run on Metal yet"),
+            ExpertNaming::GptOss => format!("{p}.mlp.router"),
         };
         let router = self.matrix(&[(router_name.clone(), count)], dim, 1.0)?;
+        if spec.naming == ExpertNaming::GptOss {
+            ensure!(scale == 1.0, "GPT-OSS experts don't scale their outputs");
+            let (gate_up, down) = self.gpt_oss_experts(p, spec, dim)?;
+            return Ok(Experts {
+                router,
+                gate_up,
+                down,
+                correction: None,
+                shared: None,
+            });
+        }
         // Every expert's gate and up projections in one tensor, and every down: Granite's way,
         // and how transformers 5 saves the others. Otherwise each expert's are named.
         let stacked = match spec.naming {
@@ -947,10 +1018,6 @@ impl MetalBackend {
         let architecture = config.architecture()?;
         if let Some(spec) = &architecture.experts {
             ensure!(
-                spec.glu.is_none() && spec.naming != ExpertNaming::GptOss,
-                "GPT-OSS's experts don't run on Metal yet"
-            );
-            ensure!(
                 spec.top_k <= 16 && spec.count <= 512,
                 "the Metal kernels handle at most 512 experts and 16 per token"
             );
@@ -967,10 +1034,6 @@ impl MetalBackend {
                 "the Metal kernels need experts' widths that are multiples of 8"
             );
         }
-        ensure!(
-            !architecture.attention_sinks,
-            "attention sinks (GPT-OSS) don't run on Metal yet"
-        );
         let latent = architecture.latent;
         let eagle3 = architecture.eagle3;
         // An EAGLE head's attention reads each token's embedding next to its hidden state.
@@ -1158,6 +1221,10 @@ impl MetalBackend {
                 v_offset: 0,
                 rope_table: shape.rope_table,
                 window: shape.window.unwrap_or(u32::MAX as usize),
+                sinks: match architecture.attention_sinks {
+                    true => Some(loader.upload(&st.load(&format!("{attn}.sinks"), &[n_heads])?)?),
+                    false => None,
+                },
                 latent: latent_layer,
             });
         }
@@ -1577,7 +1644,7 @@ impl MetalBackend {
                 self.lora(e, step, l, 2, &ws.xb, &ws.gate_up);
             }
             if on(Part::Other) {
-                self.gated(e, &ws.gate_up, &ws.gated, down.cols, batch);
+                self.gated(e, &ws.gate_up, &ws.gated, down.cols, batch, None);
             }
             if on(Part::Matmuls) {
                 self.add_block_output(
@@ -1895,8 +1962,17 @@ impl MetalBackend {
         e.dispatch([batch, 1], threads(&k.copy_rows, ROW_THREADS));
     }
 
-    /// Queue `out = act(gate) * up` for `rows` rows of `gate_up`, `hidden` wide.
-    fn gated(&self, e: &Encoder, gate_up: &Buffer, out: &Buffer, hidden: usize, rows: usize) {
+    /// Queue `out = act(gate) * up` for `rows` rows of `gate_up`, `hidden` wide: with `glu`,
+    /// GPT-OSS's clamped activation.
+    fn gated(
+        &self,
+        e: &Encoder,
+        gate_up: &Buffer,
+        out: &Buffer,
+        hidden: usize,
+        rows: usize,
+        glu: Option<ClampedGlu>,
+    ) {
         let k = &self.kernels;
         e.set_pipeline(&k.gated);
         e.set_buffer(0, gate_up, 0);
@@ -1906,6 +1982,8 @@ impl MetalBackend {
             &GatedArgs {
                 hidden: hidden as u32,
                 gelu: (self.architecture.activation == Activation::Gelu) as u32,
+                limit: glu.map_or(0.0, |glu| glu.limit),
+                alpha: glu.map_or(0.0, |glu| glu.alpha),
             },
         );
         let threads = threads(&k.gated, ROW_THREADS);
@@ -1993,7 +2071,7 @@ impl MetalBackend {
             self.moe_matmul(e, &experts.gate_up, &moe.x, &moe.gate_up, slots, mma);
         }
         if on(Part::Other) {
-            self.gated(e, &moe.gate_up, &moe.gated, hidden, slots);
+            self.gated(e, &moe.gate_up, &moe.gated, hidden, slots, spec.glu);
         }
         if on(Part::Matmuls) {
             self.moe_matmul(e, &experts.down, &moe.gated, &moe.down, slots, mma);
@@ -2022,7 +2100,7 @@ impl MetalBackend {
             self.matmul(e, gate_up, &ws.xb, &ws.gate_up, batch, false);
         }
         if on(Part::Other) {
-            self.gated(e, &ws.gate_up, &ws.gated, down.cols, batch);
+            self.gated(e, &ws.gate_up, &ws.gated, down.cols, batch, None);
         }
         let Some(gate) = gate else {
             if on(Part::Matmuls) {
@@ -2391,8 +2469,10 @@ impl MetalBackend {
                 scale: self.architecture.attention_scale,
                 softcap: self.architecture.attention_softcap,
                 window: layer.window.min(u32::MAX as usize) as u32,
+                has_sinks: layer.sinks.is_some() as u32,
             },
         );
+        e.set_buffer(8, layer.sinks.as_ref().unwrap_or(&ws.row_len), 0);
         e.set_threadgroup_memory(0, ATT_SIMDS * (self.head_dim + 2) * 4);
         e.dispatch([self.n_heads, batch], ATT_SIMDS * SIMD);
     }

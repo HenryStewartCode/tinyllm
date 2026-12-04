@@ -452,12 +452,14 @@ struct AttnArgs {
     float scale;
     float softcap;
     uint window;
+    uint has_sinks;
 };
 kernel void attention(device const float *qkv [[buffer(0)]], device const float *k_pool [[buffer(1)]],
                       device const float *v_pool [[buffer(2)]], device const uint *slots [[buffer(3)]],
                       device const uint *row_offset [[buffer(4)]],
                       device const uint *row_len [[buffer(5)]], device float *out [[buffer(6)]],
-                      constant AttnArgs &a [[buffer(7)]], threadgroup float *shared [[threadgroup(0)]],
+                      constant AttnArgs &a [[buffer(7)]], device const float *sinks [[buffer(8)]],
+                      threadgroup float *shared [[threadgroup(0)]],
                       uint2 group [[threadgroup_position_in_grid]],
                       uint simd [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]],
@@ -533,10 +535,12 @@ kernel void attention(device const float *qkv [[buffer(0)]], device const float 
         mine[1] = total;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float best = -INFINITY;
+    // A head's sink (GPT-OSS) is a score with no value: it takes its share of the weight.
+    const float sink = a.has_sinks ? sinks[head] : -INFINITY;
+    float best = sink;
     for (uint s = 0; s < ATT_SIMDS; s++)
         best = max(best, shared[s * (a.head_dim + 2)]);
-    float sum = 0.0f;
+    float sum = a.has_sinks ? precise::exp(sink - best) : 0.0f;
     for (uint s = 0; s < ATT_SIMDS; s++) {
         threadgroup float *theirs = shared + s * (a.head_dim + 2);
         sum += theirs[1] * precise::exp(theirs[0] - best);
@@ -553,9 +557,13 @@ kernel void attention(device const float *qkv [[buffer(0)]], device const float 
 }
 
 // out[row][i] = act(gate[i]) * up[i], with gate and up side by side in each row of gate_up.
+// With a `limit` over 0 it's GPT-OSS's: (u + 1) * g * sigmoid(alpha * g), with g = min(gate,
+// limit) and u the up projection clamped to [-limit, limit].
 struct GatedArgs {
     uint hidden;
     uint gelu;
+    float limit;
+    float alpha;
 };
 kernel void gated(device const float *gate_up [[buffer(0)]], device float *out [[buffer(1)]],
                   constant GatedArgs &a [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
@@ -566,6 +574,13 @@ kernel void gated(device const float *gate_up [[buffer(0)]], device float *out [
         return;
     const float g = gate_up[(ulong)row * 2 * a.hidden + i];
     const float u = gate_up[(ulong)row * 2 * a.hidden + a.hidden + i];
+    if (a.limit > 0.0f) {
+        const float x = min(g, a.limit);
+        const float clamped = clamp(u, -a.limit, a.limit);
+        out[(ulong)row * a.hidden + i] =
+            (clamped + 1.0f) * (x / (1.0f + precise::exp(-a.alpha * x)));
+        return;
+    }
     float activated;
     if (a.gelu) {
         const float inner = 0.7978845608f * (g + 0.044715f * g * g * g);

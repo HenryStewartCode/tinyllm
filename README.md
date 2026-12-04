@@ -154,9 +154,10 @@ of a single row, and the harness decodes 33 tokens/s for one request (17 before)
 bit-identical to before. A laptop's GPU slows down as it heats up under a long run (by about a
 quarter after 20 seconds of decoding Qwen3-4B), so served replies come out somewhat slower.
 
-Mixtures of experts run on Metal too (all the families below except GPT-OSS), and so does DeepSeek's
+Mixtures of experts run on Metal too (all the families below), and so does DeepSeek's
 latent attention: with 64 GB of memory, the real DeepSeek-V2-Lite-Chat (16B parameters, 31 GB)
-runs on the GPU of an M1 Max. GPT-OSS and `--quantization int8` don't run on Metal yet; with
+runs on the GPU of an M1 Max. GPT-OSS runs there with its experts unpacked to 16 bits (the real
+`gpt-oss-20b` hasn't been tried on it). `--quantization int8` doesn't run on Metal yet; with
 `--device auto` such a model runs on the CPU instead. The KV cache is 32-bit, and its size comes
 from `--cache-mb` as on the CPU.
 
@@ -981,6 +982,8 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   give exactly the same logits as the same values unpacked on the CPU, and on the GPU within 9e-4
   of them, against 5.7e-2 for 16-bit rounding. The real `gpt-oss-20b` answers and reasons sensibly,
   keeps to JSON schemas in its answer, and calls a weather tool, then answers from its result.
+  On the Apple GPU a small random GPT-OSS (`scripts/make_gpt_oss.py`), plain and packed in MXFP4,
+  matches the CPU to within 4e-5, with the same 32 greedy tokens.
 - **A real mixture of experts:** Granite 3.1 1B-A400M matches 32-bit `transformers` to within
   2.2e-4 on the CPU, and its greedy generations are identical for 32 tokens on the CPU and the GPU
   (where `transformers`' 16-bit mode diverged after one token on one prompt).
@@ -1078,7 +1081,7 @@ speed is level on those models; what's missing is breadth.
 | Reasoning parsers, thinking budgets | yes, for many families | yes, for `<think>` models (Qwen3, SmolLM3, DeepSeek-R1 and others) and GPT-OSS's harmony channels (budgets for `<think>` models only) |
 | Speculative decoding | yes: EAGLE (with draft trees), MTP, draft models, n-grams | EAGLE-3 heads, draft models and n-grams, with replies exactly as without it; EAGLE-3 accepts as many tokens a step as SGLang's with the same head. EAGLE-3 draft trees as branches off the main guesses and off each other (`--speculative-eagle-topk`). **No MTP** |
 | LoRA adapters | yes, mixed in batches, loaded and unloaded while running | yes, mixed in batches, chosen by `model` or `lora_path`, loaded and unloaded while running (unloading doesn't free their memory yet) |
-| Architectures | many | Llama-style (Llama, Mistral, Qwen2/3, SmolLM2/3, Phi-3, Granite, Gemma 1–3) and mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, Granite MoE, GPT-OSS, and DeepSeek V2/V3, with only the latent in the cache on the GPUs: on a B200, 2–3.2x behind SGLang on DeepSeek-V2-Lite-Chat and 3.1–5.1x on Qwen3-30B-A3B). GPT-OSS doesn't run on the Apple GPU yet. **No hybrid attention models (Qwen3-Next, Jamba)** |
+| Architectures | many | Llama-style (Llama, Mistral, Qwen2/3, SmolLM2/3, Phi-3, Granite, Gemma 1–3) and mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, Granite MoE, GPT-OSS, and DeepSeek V2/V3, with only the latent in the cache on the GPUs: on a B200, 2–3.2x behind SGLang on DeepSeek-V2-Lite-Chat and 3.1–5.1x on Qwen3-30B-A3B). **No hybrid attention models (Qwen3-Next, Jamba)** |
 | Sliding-window attention, logit soft-capping | yes | yes |
 | Embedding models | yes | yes, with last-token pooling |
 | Rerank models | yes | yes, rerankers that judge with "yes" and "no" (Qwen3-Reranker); **no** cross-encoders with classification heads (BERT-style) |
@@ -1092,7 +1095,7 @@ Biggest gaps first, the plan is: the experts' matmul for DeepSeek and other mixt
 (DeepSeek-V2-Lite 1.2x behind SGLang at one request and 1.4x at 256 on an H100, 1.6-2x decoding
 after a long prompt), dense models' throughput at
 256 requests (1.3x behind on Qwen2.5-0.5B on an H100) and a 7B model's at 32 to 128 (1.1-1.2x behind on a 24 GB card), one stream's small kernels and `tinyllm_linear`'s gap to cuBLAS (decoding and long prompts 1.1-1.5x behind on Qwen3-0.6B), checking
-EAGLE trees' tokens once each, DeepSeek's multi-token prediction, then GPT-OSS on the Apple GPU.
+EAGLE trees' tokens once each, then DeepSeek's multi-token prediction.
 
 Other limitations: only BPE tokenizers are supported (not SentencePiece Unigram or WordPiece,
 though that covers the Llama family), embeddings only use last-token pooling, and sliding windows

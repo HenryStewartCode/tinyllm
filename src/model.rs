@@ -344,12 +344,25 @@ fn load_experts(
     })
 }
 
-/// GPT-OSS's experts: `gate_up_proj` holds each expert's gate and up projections with their rows
-/// alternating, and `down_proj` its down projection, all with biases. They're either plain
-/// matrices, `[experts, in, out]`, or packed in MXFP4 as `[experts, out, in]`, which become
-/// bfloat16 (exactly).
-fn load_gpt_oss_experts(st: &SafeTensors, p: &str, spec: &Experts, dim: usize) -> Result<Vec<Mlp>> {
-    let (count, h) = (spec.count, spec.hidden);
+/// GPT-OSS's experts' tensors as each expert's `[out, in]` matrices one after another: 16-bit
+/// (`_half`, when the checkpoint packs them in MXFP4) or 32-bit (`_full`), the other pair empty.
+/// `gate_up`'s rows alternate between the gate's and the up projection's.
+pub(crate) struct GptOssTensors {
+    pub gate_up_half: Vec<u16>,
+    pub down_half: Vec<u16>,
+    pub gate_up_full: Vec<f32>,
+    pub down_full: Vec<f32>,
+    pub gate_up_bias: Vec<f32>,
+    pub down_bias: Vec<f32>,
+}
+
+pub(crate) fn gpt_oss_expert_tensors(
+    st: &SafeTensors,
+    p: &str,
+    count: usize,
+    h: usize,
+    dim: usize,
+) -> Result<GptOssTensors> {
     let gate_up = format!("{p}.mlp.experts.gate_up_proj");
     let down = format!("{p}.mlp.experts.down_proj");
     let gate_up_bias = st.load(&format!("{gate_up}_bias"), &[count, 2 * h])?;
@@ -386,6 +399,30 @@ fn load_gpt_oss_experts(st: &SafeTensors, p: &str, spec: &Experts, dim: usize) -
                 )
             }
         };
+    Ok(GptOssTensors {
+        gate_up_half,
+        down_half,
+        gate_up_full,
+        down_full,
+        gate_up_bias,
+        down_bias,
+    })
+}
+
+/// GPT-OSS's experts: `gate_up_proj` holds each expert's gate and up projections with their rows
+/// alternating, and `down_proj` its down projection, all with biases. They're either plain
+/// matrices, `[experts, in, out]`, or packed in MXFP4 as `[experts, out, in]`, which become
+/// bfloat16 (exactly).
+fn load_gpt_oss_experts(st: &SafeTensors, p: &str, spec: &Experts, dim: usize) -> Result<Vec<Mlp>> {
+    let (count, h) = (spec.count, spec.hidden);
+    let GptOssTensors {
+        gate_up_half,
+        down_half,
+        gate_up_full,
+        down_full,
+        gate_up_bias,
+        down_bias,
+    } = gpt_oss_expert_tensors(st, p, count, h, dim)?;
     let half = !gate_up_half.is_empty();
     Ok((0..count)
         .map(|e| {
