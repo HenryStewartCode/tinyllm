@@ -6,8 +6,8 @@ and fast structured output, behind OpenAI-, Anthropic- and Ollama-compatible API
 Llama-style models (Llama 2/3, Qwen2.5, Qwen3, Mistral, SmolLM2/3, Phi-3, Granite, Gemma 1–3,
 TinyLlama), mixtures of experts (Qwen3-MoE, Mixtral, OLMoE, Granite MoE, Qwen2-MoE, GPT-OSS,
 DeepSeek V2 and V3),
-reasoning models, embedding models, a hybrid with Mamba layers (Jamba), and the Qwen2-, Qwen2.5- and Qwen3-VL
-models (which read pictures and videos) straight from Hugging Face checkpoints, on
+reasoning models, embedding models, a hybrid with Mamba layers (Jamba), the Qwen2-, Qwen2.5- and Qwen3-VL
+models (which read pictures and videos) and InternVL3 straight from Hugging Face checkpoints, on
 NVIDIA GPUs, Apple GPUs or the CPU, with no ML framework underneath. Everything from weight loading and
 tokenization to the GPU and SIMD kernels and the HTTP server is here, in about 18,000 lines
 including tests. See [How it compares with SGLang](#how-it-compares-with-sglang) for what's still
@@ -48,6 +48,7 @@ cargo run --release -- -m models/SmolLM2-135M-Instruct --chat
 | `Qwen/Qwen3-Embedding-0.6B` | 1.2 GB | | an embedding model, for `/v1/embeddings`. Verified. |
 | `Qwen/Qwen2.5-VL-3B-Instruct` | 7.5 GB | | reads pictures and videos (see [Images and video](#images-and-video)). Verified. |
 | `Qwen/Qwen2-VL-2B-Instruct`, `Qwen/Qwen3-VL-2B-Instruct` | 4.4 GB, 4.3 GB | | the same (not on the Apple GPU yet). Verified. |
+| `OpenGVLab/InternVL3-1B-hf` | 1.9 GB | | reads pictures (not on the Apple GPU yet). Verified. |
 | `ai21labs/AI21-Jamba-Reasoning-3B` | 6.4 GB | | a hybrid of Mamba and attention layers, CPU only (see [Hybrid models](#hybrid-models-jamba)). Verified. |
 | `BAAI/bge-small-en-v1.5`, `sentence-transformers/all-MiniLM-L6-v2` | 130 MB, 90 MB | | BERT-style embedding models, CPU only. Verified. |
 | `HuggingFaceTB/SmolLM2-360M-Instruct`, `SmolLM2-1.7B-Instruct` | 720 MB, 3.4 GB | | same architecture as the 135M |
@@ -395,9 +396,10 @@ it leaves is small, hence the smaller batches and cache.
 
 ### Images and video
 
-Qwen2-VL, Qwen2.5-VL and Qwen3-VL models read pictures and videos, on the CPU and NVIDIA GPUs
-(Qwen2.5-VL on the Apple GPU too; the others' vision encoders aren't there yet). `download.sh`
-also fetches the `preprocessor_config.json`, `video_preprocessor_config.json` and
+Qwen2-VL, Qwen2.5-VL and Qwen3-VL models read pictures and videos, and InternVL3
+(`OpenGVLab/InternVL3-1B-hf`, transformers' layout of it) reads pictures, on the CPU and NVIDIA
+GPUs (Qwen2.5-VL on the Apple GPU too; the others' vision encoders aren't there yet).
+`download.sh` also fetches the `preprocessor_config.json`, `video_preprocessor_config.json` and
 `chat_template.json` they need. Send a picture as a data URL, the way the OpenAI API takes one:
 
 ```bash
@@ -430,6 +432,13 @@ picture's tokens after the language model's first three layers. Repeating a pict
 extra: the prefix cache recognizes it, so a follow-up question about the same picture only runs
 the new words.
 
+InternVL works differently: its processor cuts a picture into 448×448 tiles, in the grid of 1 to
+12 tiles closest to its shape, plus the whole picture shrunk to one more tile if there's more than
+one (a 448×336 picture is 4×3 tiles and the thumbnail, 3,328 tokens), and its encoder (InternViT,
+a ViT with a class token, learned positions and no RoPE) reads each tile on its own; each 2×2
+block of patches goes through a projector into one token, between `<img>` and `</img>`, at plain
+one-after-another positions. Videos aren't done for it.
+
 A video's frames are all resized to the size its first frame resizes to (under the video
 processor's pixel limits; Qwen3-VL's count every frame against its limit), the last frame is
 repeated if there's an odd number, and each pair of frames makes one step of the patches' time,
@@ -439,7 +448,7 @@ the prompt on its own, after its time as text (`<1.2 seconds>`).
 
 Encoding the 448×336 test picture takes 5 s on the M1 Max's CPU, 0.11 s on the RTX 2000 Ada, and
 0.05–0.09 s on the RTX PRO 4000 (Qwen3-VL-2B and Qwen2-VL-2B); six 448×448 frames take 0.5 s
-there (Qwen2-VL-2B, 768 tokens).
+there (Qwen2-VL-2B, 768 tokens), and InternVL3-1B's 13 tiles of the test picture 1.4 s.
 
 Pictures and frames are sent as data, or, on a server started with `--fetch-images`, named by
 `http` or `https` URL (up to 20 MB, a few redirects; the server then requests whatever address a
@@ -848,7 +857,7 @@ What makes it a server rather than a loop:
 | [`src/model.rs`](src/model.rs) | The transformer's batched forward pass on the CPU. |
 | [`src/mamba.rs`](src/mamba.rs) | Jamba's Mamba layers on the CPU, and each sequence's state in them. |
 | [`src/encoder.rs`](src/encoder.rs) | BERT-style encoders on the CPU: cross-encoder rerankers and embedding models, with their WordPiece and unigram tokenizers. |
-| [`src/vision.rs`](src/vision.rs) | Pictures: decoding, resizing into patches, and the vision encoder on the CPU (and on the GPUs in [`metal/vision.rs`](src/metal/vision.rs) and [`cuda/vision.rs`](src/cuda/vision.rs)). |
+| [`src/vision.rs`](src/vision.rs) | Pictures and videos: decoding, resizing and tiling into patches, and the vision encoders (Qwen2/2.5/3-VL's, InternViT) on the CPU (and on the GPUs in [`metal/vision.rs`](src/metal/vision.rs) and [`cuda/vision.rs`](src/cuda/vision.rs)). |
 | [`src/ops.rs`](src/ops.rs) | Numeric kernels: interleaved weight storage (32- or 16-bit) and a NEON matrix kernel, RMSNorm, RoPE, softmax, SwiGLU, vectorized `exp`. |
 | [`src/pool.rs`](src/pool.rs) | A spinning fork-join thread pool: a forward pass is hundreds of parallel sections lasting microseconds each. |
 | [`src/sampler.rs`](src/sampler.rs) | Temperature, top-k, top-p, min-p, repetition/frequency/presence penalties, logit bias. |
@@ -1324,8 +1333,24 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   nothing reads. A six-frame video (448×448, 2 frames a second, given to both as frames) on
   Qwen2-VL on the CPU: the same 800 prompt tokens, the top token the same at every position, within
   6.6e-4 at the last, and the same 13-token reply; on the GPU in 16 bits the reply parts ways after
-  4 tokens at a near tie (0.015 apart in `transformers`' own scores). Qwen2.5-VL's logits are
-  bit-identical to before these models were added, on the CPU, the Apple GPU and the NVIDIA GPU.
+  4 tokens at a near tie (0.015 apart in `transformers`' own scores), while in 32 bits a
+  five-frame video (the last frame repeated) gives the same 16-token reply, the top token the same
+  everywhere, within 2.0e-4 at the last position. Qwen2.5-VL-3B with the six-frame video (time
+  positions two a second): on the CPU the same 12-token reply, within 7.8e-5 at the last position;
+  on the GPU in 16 bits the same reply too. Qwen3-VL-2B (per-frame timestamps as text): five
+  frames (the last repeated) on the CPU, within 4.6e-5 at the last position and the same 13-token
+  reply; six frames on the GPU in 16 bits, the same reply. Qwen3-VL on the GPU in 32 bits, the picture: within 3.0e-3, the same
+  reply. InternVL3-1B on the CPU, the picture in 13 tiles (3,346 prompt tokens, the same as
+  `transformers`'): logits within 2.1e-3 at every position, the top token the same everywhere,
+  and the same 17-token reply; on the GPU in 32 bits within 1.9e-3 and the same reply, in 16
+  bits the reply's second word differs ("features" for "shows", 0.018 apart in `transformers`'
+  scores). Qwen2.5-VL's logits are bit-identical to before these models were
+  added, on the CPU, the Apple GPU and the NVIDIA GPU. Through the server on the NVIDIA GPU,
+  `scripts/vision_test.py` passes for all four models: a picture in the OpenAI, Anthropic and
+  Ollama forms, the prefix cache reusing it (208 of 220 prompt tokens cached the second time for
+  Qwen2-VL, 3,344 of 3,346 for InternVL), a four-frame video in Qwen's and OpenAI's forms giving
+  the same reply, a video file and a URL refused with their explanations, and a text, a picture
+  and a video request giving the same replies together as alone.
 - **Images (earlier):** Qwen2.5-VL-3B on the CPU against `transformers` in 32 bits: logits within 2.7e-3 at
   every position of a 220-token picture prompt, and the same greedy reply. The Apple GPU against
   the CPU: within 3.1e-3, with the same top token at all 220 positions. The NVIDIA GPU in 16 bits
@@ -1369,7 +1394,7 @@ token by token after long prompts it is ahead everywhere; what's missing otherwi
 | Sliding-window attention, logit soft-capping | yes | yes |
 | Embedding models | yes | yes: decoders with last-token pooling, and BERT-style encoders (sentence-transformers' bge, MiniLM) with first-token or mean pooling, the latter on the CPU only |
 | Rerank models | yes | yes: rerankers that judge with "yes" and "no" (Qwen3-Reranker), and cross-encoders with classification heads (BERT and XLM-RoBERTa), the latter on the CPU only |
-| Vision | yes, many models, with video | Qwen2-VL, Qwen2.5-VL and Qwen3-VL on the CPU and NVIDIA GPUs (Qwen2.5-VL on the Apple GPU too), pictures sent as data or fetched by URL (`--fetch-images`), and videos sent as lists of frames. **Video files aren't decoded; no vision models outside the Qwen VL family** |
+| Vision | yes, many models, with video | Qwen2-VL, Qwen2.5-VL, Qwen3-VL and InternVL3 on the CPU and NVIDIA GPUs (Qwen2.5-VL on the Apple GPU too), pictures sent as data or fetched by URL (`--fetch-images`), and videos sent as lists of frames (Qwen VL models). **Video files aren't decoded; no LLaVA, Gemma 3, Llama 4 or other vision families yet** |
 | Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head, and with Skywork-Reward-Llama-3.1-8B on an NVIDIA GPU) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |

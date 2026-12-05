@@ -10,17 +10,20 @@ use super::{
 };
 use crate::config::{VisionConfig, VisionKind};
 use crate::safetensors::SafeTensors;
-use crate::vision::{EPS, Layout, Patches, layout, position_embeddings, reorder, unorder};
+use crate::vision::{
+    EPS, Layout, Patches, internvit_positions, layout, position_embeddings, reorder, unorder,
+};
 use anyhow::{Context, Result, ensure};
 
 /// The largest head `vision_attention` takes.
 const VISION_HEAD: usize = 128;
 
-/// A norm's weights: RMS (no bias) or LayerNorm.
+/// A norm's weights: RMS (no bias) or LayerNorm, and its epsilon.
 #[derive(Clone, Copy)]
 struct Norm {
     weight: Pointer,
     bias: Option<Pointer>,
+    eps: f32,
 }
 
 enum Mlp {
@@ -43,13 +46,14 @@ struct Block {
     mlp: Mlp,
 }
 
-/// A merger: a norm over each patch (or over each block of patches, for DeepStack's), then
-/// `fc2(gelu(fc1(x)))`.
+/// A merger: a norm over each patch (or over each block of patches, for DeepStack's and
+/// InternVL's projector), then `fc2(gelu(fc1(x)))`, `fc1` being `mid` wide.
 struct Merger {
     norm: Norm,
     whole_block: bool,
     fc1: Matrix,
     fc2: Matrix,
+    mid: usize,
 }
 
 /// The vision encoder's weights on the GPU.
@@ -61,6 +65,8 @@ pub(super) struct VisionTower {
     /// Qwen3-VL's learned position embeddings, kept on the CPU, which resamples them to each
     /// image's grid.
     pos_embed: Option<Vec<f32>>,
+    /// InternViT's class token, on the CPU, which adds its position embedding.
+    cls: Option<Vec<f32>>,
     blocks: Vec<Block>,
     merger: Merger,
     deepstack: Vec<Merger>,
@@ -100,6 +106,9 @@ impl VisionTower {
             precision,
             num_params,
         };
+        if c.kind == VisionKind::InternVit {
+            return Self::load_internvit(&mut l, c, inner);
+        }
         let layer = c.layer_norms();
         let names = c.names();
         let mut blocks = Vec::with_capacity(c.depth);
@@ -141,6 +150,7 @@ impl VisionTower {
                     [c.out_hidden_size, merged],
                     [c.out_hidden_size, merged],
                 )?,
+                mid: merged,
             })
         };
         let main = merger(names.merger.map(|n| format!("visual.{n}")), false)?;
@@ -174,9 +184,80 @@ impl VisionTower {
                 [d, patch_len],
             )?,
             pos_embed,
+            cls: None,
             blocks,
             merger: main,
             deepstack,
+        })
+    }
+
+    /// InternVL's InternViT and projector (see [`VisionKind::InternVit`]), its layer scales
+    /// folded into the matrices before them.
+    fn load_internvit(l: &mut Loader, c: &VisionConfig, inner: usize) -> Result<Self> {
+        let (d, patch_len) = (c.hidden_size, c.patch_len());
+        let merged = d * c.spatial_merge_size.pow(2);
+        let out = c.out_hidden_size;
+        let st = l.st;
+        let e = "vision_tower.embeddings";
+        let mut blocks = Vec::with_capacity(c.depth);
+        for i in 0..c.depth {
+            let p = format!("vision_tower.encoder.layer.{i}");
+            let attn = |n: &str| format!("{p}.attention.{n}");
+            let scale_1 = st.load(&format!("{p}.lambda_1"), &[d])?;
+            let scale_2 = st.load(&format!("{p}.lambda_2"), &[d])?;
+            blocks.push(Block {
+                norm1: l.norm_eps(&format!("{p}.layernorm_before"), d, true, c.norm_eps)?,
+                qkv: l.padded(
+                    &[attn("q_proj"), attn("k_proj"), attn("v_proj")],
+                    [d, d],
+                    [d, d],
+                )?,
+                proj: l.scaled(&[attn("projection_layer")], [d, d], [d, d], Some(&scale_1))?,
+                norm2: l.norm_eps(&format!("{p}.layernorm_after"), d, true, c.norm_eps)?,
+                mlp: Mlp::Plain {
+                    fc1: l.padded(
+                        &[format!("{p}.mlp.fc1")],
+                        [c.intermediate_size, d],
+                        [inner, d],
+                    )?,
+                    fc2: l.scaled(
+                        &[format!("{p}.mlp.fc2")],
+                        [d, c.intermediate_size],
+                        [d, inner],
+                        Some(&scale_2),
+                    )?,
+                    activation: 0,
+                },
+            });
+        }
+        let [norm, fc1, fc2] = c.names().merger;
+        let positions = st
+            .shape(&format!("{e}.position_embeddings"))
+            .context("InternViT has no position embeddings")?
+            .iter()
+            .product::<usize>()
+            / d;
+        *l.num_params += (positions + 1) * d;
+        Ok(Self {
+            config: c.clone(),
+            inner,
+            patch_embed: l.padded(
+                &[format!("{e}.patch_embeddings.projection")],
+                [d, patch_len],
+                [d, patch_len],
+            )?,
+            pos_embed: Some(st.load(&format!("{e}.position_embeddings"), &[1, positions, d])?),
+            cls: Some(st.load(&format!("{e}.cls_token"), &[1, 1, d])?),
+            blocks,
+            // nn.LayerNorm's default epsilon.
+            merger: Merger {
+                norm: l.norm_eps(norm, merged, true, 1e-5)?,
+                whole_block: true,
+                fc1: l.padded(&[fc1.to_string()], [out, merged], [out, merged])?,
+                fc2: l.padded(&[fc2.to_string()], [out, out], [out, out])?,
+                mid: out,
+            },
+            deepstack: Vec::new(),
         })
     }
 }
@@ -184,12 +265,17 @@ impl VisionTower {
 impl Loader<'_> {
     /// A norm's weight, and its bias if it's a LayerNorm.
     fn norm(&mut self, name: &str, len: usize, layer: bool) -> Result<Norm> {
+        self.norm_eps(name, len, layer, EPS)
+    }
+
+    fn norm_eps(&mut self, name: &str, len: usize, layer: bool, eps: f32) -> Result<Norm> {
         Ok(Norm {
             weight: self.vector(&format!("{name}.weight"), len)?,
             bias: match layer {
                 true => Some(self.vector(&format!("{name}.bias"), len)?),
                 false => None,
             },
+            eps,
         })
     }
 
@@ -203,11 +289,17 @@ impl Loader<'_> {
 
     /// Matrices of `[rows, cols]` (whatever shape they're stored in), each laid out in
     /// `[padded_rows, padded_cols]` with zeros around it, stacked, and their biases if any.
-    fn padded(
+    fn padded(&mut self, parts: &[String], size: [usize; 2], padded: [usize; 2]) -> Result<Matrix> {
+        self.scaled(parts, size, padded, None)
+    }
+
+    /// `padded`, with each row (and its bias) multiplied by `scale`'s value for it, if given.
+    fn scaled(
         &mut self,
         parts: &[String],
         [rows, cols]: [usize; 2],
         [padded_rows, padded_cols]: [usize; 2],
+        scale: Option<&[f32]>,
     ) -> Result<Matrix> {
         let total = parts.len() * padded_rows;
         let mut f32_values = Vec::new();
@@ -229,15 +321,37 @@ impl Loader<'_> {
                 "{name} has {shape:?} weights, not {rows} x {cols}"
             );
             let first = i * padded_rows * padded_cols;
-            match self.precision {
-                Precision::F32 => place(
+            let scaled = |mut values: Vec<f32>, scale: &[f32]| {
+                for (r, row) in values.chunks_mut(cols).enumerate() {
+                    row.iter_mut().for_each(|v| *v *= scale[r]);
+                }
+                values
+            };
+            match (self.precision, scale) {
+                (Precision::F32, Some(scale)) => place(
+                    &mut f32_values,
+                    &scaled(self.st.load(&name, &shape)?, scale),
+                    first,
+                    cols,
+                    padded_cols,
+                ),
+                (Precision::Bf16, Some(scale)) => place(
+                    &mut bf16_values,
+                    &(scaled(self.st.load(&name, &shape)?, scale).iter())
+                        .map(|&v| crate::safetensors::f32_to_bf16(v))
+                        .collect::<Vec<_>>(),
+                    first,
+                    cols,
+                    padded_cols,
+                ),
+                (Precision::F32, None) => place(
                     &mut f32_values,
                     &self.st.load(&name, &shape)?,
                     first,
                     cols,
                     padded_cols,
                 ),
-                Precision::Bf16 => place(
+                (Precision::Bf16, None) => place(
                     &mut bf16_values,
                     &self.st.load_bf16(&name, &shape)?,
                     first,
@@ -248,7 +362,10 @@ impl Loader<'_> {
             *self.num_params += rows * cols;
             let bias_name = format!("{part}.bias");
             if self.st.contains(&bias_name) {
-                let values = self.st.load(&bias_name, &[rows])?;
+                let mut values = self.st.load(&bias_name, &[rows])?;
+                if let Some(scale) = scale {
+                    values.iter_mut().zip(scale).for_each(|(v, s)| *v *= s);
+                }
                 *self.num_params += rows;
                 bias.get_or_insert_with(|| vec![0.0; total])[i * padded_rows..][..rows]
                     .copy_from_slice(&values);
@@ -351,6 +468,17 @@ impl CudaBackend {
         let head_dim = d / heads;
         let unit = c.spatial_merge_size.pow(2);
         let (patch_len, merged, out_dim) = (c.patch_len(), d * unit, c.out_hidden_size);
+        // InternViT looks at each tile of a picture on its own.
+        let [tiles, grid_h, grid_w] = patches.grid;
+        if tower.cls.is_some() && tiles > 1 {
+            let len = patches.values.len() / tiles;
+            let mut out = Vec::new();
+            for values in patches.values.chunks(len) {
+                let tile = Patches::new(values.to_vec(), [1, grid_h, grid_w]);
+                out.extend(self.encode_image_on_gpu(&tile)?);
+            }
+            return Ok(out);
+        }
         let Layout {
             order,
             windows,
@@ -361,8 +489,11 @@ impl CudaBackend {
         } = layout(c, patches)?;
         let n = input.len() / patch_len;
         let tokens = n / unit;
+        // InternViT's class token goes first, and with it every row is one further on.
+        let first = tower.cls.is_some() as usize;
+        let m = n + first;
         // The matrix kernels can touch rows past the last.
-        let rows = n + PADDING_ROWS;
+        let rows = m + PADDING_ROWS;
 
         let mut b = Buffers {
             gpu,
@@ -392,14 +523,22 @@ impl CudaBackend {
         let x = b.floats(rows * d)?;
         let xb = b.input(precision, rows, d)?;
         let qkv = b.floats(rows * 3 * d)?;
-        let (keys, values, attended) = (b.floats(n * d)?, b.floats(n * d)?, b.floats(n * d)?);
+        let (keys, values, attended) = (b.floats(m * d)?, b.floats(m * d)?, b.floats(m * d)?);
         let gate_up = b.floats(rows * 2 * inner)?;
         let gated = b.input(precision, rows, inner)?;
-        let (cos, sin) = (b.upload(&cos)?, b.upload(&sin)?);
-        // The patches are their own KV slots. Each sees its window's, or its frame's.
-        let slots = b.upload(&(0..n as i32).collect::<Vec<_>>())?;
+        // InternViT has no RoPE: turning by nothing leaves its queries and keys as they are.
+        let (cos, sin) = match first {
+            0 => (b.upload(&cos)?, b.upload(&sin)?),
+            _ => (
+                b.upload(&vec![1.0f32; m * head_dim / 2])?,
+                b.upload(&vec![0.0f32; m * head_dim / 2])?,
+            ),
+        };
+        // The patches are their own KV slots. Each sees its window's, or its frame's (with
+        // InternViT, every row).
+        let slots = b.upload(&(0..m as i32).collect::<Vec<_>>())?;
         let mut segments = |starts: &[usize]| -> Result<(Pointer, Pointer)> {
-            let (mut first, mut len) = (vec![0i32; n], vec![0i32; n]);
+            let (mut first, mut len) = (vec![0i32; m], vec![0i32; m]);
             for w in starts.windows(2) {
                 first[w[0]..w[1]].fill(w[0] as i32);
                 len[w[0]..w[1]].fill((w[1] - w[0]) as i32);
@@ -407,7 +546,10 @@ impl CudaBackend {
             Ok((b.upload(&first)?, b.upload(&len)?))
         };
         let windowed = segments(&windows)?;
-        let whole = segments(&frames)?;
+        let whole = match first {
+            0 => segments(&frames)?,
+            _ => segments(&[0, m])?,
+        };
         let token_rows = tokens + PADDING_ROWS;
         // `[n, d]` row-major is `[tokens, merged]`.
         let normed = b.floats(token_rows * merged)?;
@@ -415,7 +557,7 @@ impl CudaBackend {
             Precision::Bf16 => b.input(precision, token_rows, merged)?,
             Precision::F32 => normed,
         };
-        let hidden = b.floats(token_rows * merged)?;
+        let hidden = b.floats(token_rows * merged.max(tower.merger.mid))?;
         let outs = (0..1 + tower.deepstack.len())
             .map(|_| b.floats(token_rows * out_dim))
             .collect::<Result<Vec<_>>>()?;
@@ -437,7 +579,7 @@ impl CudaBackend {
                             Arg::Ptr(norm.weight),
                             Arg::Ptr(bias),
                             Arg::Int(dim),
-                            Arg::Float(EPS),
+                            Arg::Float(norm.eps),
                             Arg::Int(chunks),
                         ],
                     ),
@@ -449,7 +591,7 @@ impl CudaBackend {
                             Arg::Ptr(to),
                             Arg::Ptr(norm.weight),
                             Arg::Int(dim),
-                            Arg::Float(EPS),
+                            Arg::Float(norm.eps),
                             Arg::Ptr(Pointer::NULL),
                             Arg::Int(chunks),
                             Arg::Int(dim),
@@ -463,13 +605,15 @@ impl CudaBackend {
                             Arg::Ptr(to),
                             Arg::Ptr(norm.weight),
                             Arg::Int(dim),
-                            Arg::Float(EPS),
+                            Arg::Float(norm.eps),
                             Arg::Ptr(Pointer::NULL),
                         ],
                     ),
                 }
             };
-        let norm = |weights: Norm| norm_rows(weights, x, xb, n, d, precision == Precision::Bf16);
+        let norm = |weights: Norm| norm_rows(weights, x, xb, m, d, precision == Precision::Bf16);
+        // The patches' rows, after any class token.
+        let patches_x = x.offset(first * d);
         // 32-bit values into the tile layout, for the next 16-bit matrix.
         let tiles = |from: Pointer, count: usize, cols: usize, to: Pointer| {
             gpu.launch(
@@ -501,17 +645,18 @@ impl CudaBackend {
         // since `[n, d]` only reads as `[tokens, merged]` that way.
         let merge = |merger: &Merger, out: Pointer| -> Result<()> {
             match merger.whole_block {
-                true => norm_rows(merger.norm, x, normed, tokens, merged, false)?,
-                false => norm_rows(merger.norm, x, normed, n, d, false)?,
+                true => norm_rows(merger.norm, patches_x, normed, tokens, merged, false)?,
+                false => norm_rows(merger.norm, patches_x, normed, n, d, false)?,
             }
             if precision == Precision::Bf16 {
                 tiles(normed, tokens, merged, m_input)?;
             }
+            let mid = merger.mid;
             matmul(&merger.fc1, m_input, tokens, hidden, false)?;
-            activate(hidden, tokens * merged, 0)?;
+            activate(hidden, tokens * mid, 0)?;
             let fc2_input = match precision {
                 Precision::Bf16 => {
-                    tiles(hidden, tokens, merged, m_input)?;
+                    tiles(hidden, tokens, mid, m_input)?;
                     m_input
                 }
                 Precision::F32 => hidden,
@@ -520,25 +665,32 @@ impl CudaBackend {
         };
 
         // Qwen3-VL's position embeddings go in first, for the patch embedding to add to.
-        let embed_into = match &tower.pos_embed {
-            Some(table) => {
+        // (InternViT's too, and its class token with its own, before the patches.)
+        let embed_into = match (&tower.pos_embed, &tower.cls) {
+            (Some(table), Some(cls)) => {
+                let mut added = internvit_positions(table, d, patches.grid, c.spatial_merge_size)?;
+                added[..d].iter_mut().zip(cls).for_each(|(a, c)| *a += c);
+                gpu.write_now(x, &added)?;
+                true
+            }
+            (Some(table), None) => {
                 let added = position_embeddings(table, d, patches.grid, c.spatial_merge_size);
                 gpu.write_now(x, &reorder(&order, &added, unit * d))?;
                 true
             }
-            None => false,
+            _ => false,
         };
-        matmul(&tower.patch_embed, in_tiles, n, x, embed_into)?;
+        matmul(&tower.patch_embed, in_tiles, n, patches_x, embed_into)?;
         for (l, block) in tower.blocks.iter().enumerate() {
             let (starts, lens) = match c.windowed(l) {
                 true => windowed,
                 false => whole,
             };
             norm(block.norm1)?;
-            matmul(&block.qkv, xb, n, qkv, false)?;
+            matmul(&block.qkv, xb, m, qkv, false)?;
             gpu.launch(
                 k.rope_store,
-                [n, 1],
+                [m, 1],
                 &[
                     Arg::Ptr(qkv),
                     Arg::Int(3 * d),
@@ -554,7 +706,7 @@ impl CudaBackend {
             )?;
             gpu.launch(
                 k.vision_attention,
-                [n, heads],
+                [m, heads],
                 &[
                     Arg::Ptr(qkv),
                     Arg::Int(3 * d),
@@ -570,19 +722,19 @@ impl CudaBackend {
             )?;
             match precision {
                 Precision::Bf16 => {
-                    tiles(attended, n, d, xb)?;
-                    matmul(&block.proj, xb, n, x, true)?;
+                    tiles(attended, m, d, xb)?;
+                    matmul(&block.proj, xb, m, x, true)?;
                 }
-                Precision::F32 => matmul(&block.proj, attended, n, x, true)?,
+                Precision::F32 => matmul(&block.proj, attended, m, x, true)?,
             }
             norm(block.norm2)?;
             match &block.mlp {
                 Mlp::Gated { gate_up: w, down } => {
-                    matmul(w, xb, n, gate_up, false)?;
+                    matmul(w, xb, m, gate_up, false)?;
                     match precision {
                         Precision::Bf16 => gpu.launch(
                             k.swiglu_bf16,
-                            [n, inner.div_ceil(SWIGLU_COLUMNS)],
+                            [m, inner.div_ceil(SWIGLU_COLUMNS)],
                             &[
                                 Arg::Ptr(gate_up),
                                 Arg::Ptr(gated),
@@ -592,11 +744,11 @@ impl CudaBackend {
                         )?,
                         Precision::F32 => gpu.launch(
                             k.swiglu,
-                            [n, 1],
+                            [m, 1],
                             &[Arg::Ptr(gate_up), Arg::Ptr(gated), Arg::Int(inner)],
                         )?,
                     }
-                    matmul(down, gated, n, x, true)?;
+                    matmul(down, gated, m, x, true)?;
                 }
                 Mlp::Plain {
                     fc1,
@@ -604,16 +756,16 @@ impl CudaBackend {
                     activation,
                 } => {
                     // `gate_up` has room for the first matrix's output, `[n, inner]`.
-                    matmul(fc1, xb, n, gate_up, false)?;
-                    activate(gate_up, n * inner, *activation)?;
+                    matmul(fc1, xb, m, gate_up, false)?;
+                    activate(gate_up, m * inner, *activation)?;
                     let input = match precision {
                         Precision::Bf16 => {
-                            tiles(gate_up, n, inner, gated)?;
+                            tiles(gate_up, m, inner, gated)?;
                             gated
                         }
                         Precision::F32 => gate_up,
                     };
-                    matmul(fc2, input, n, x, true)?;
+                    matmul(fc2, input, m, x, true)?;
                 }
             }
             if let Some(j) = c.deepstack_visual_indexes.iter().position(|&i| i == l) {

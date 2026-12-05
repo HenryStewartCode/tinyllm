@@ -162,24 +162,25 @@ impl SafeTensors {
                 })
                 .collect();
         }
-        // Newer multimodal checkpoints (Qwen3-VL's) nest the language model and the vision
-        // encoder: `model.language_model.*` is where `model.*` would be, `model.visual.*` where
-        // `visual.*` would.
-        if st
-            .tensors
-            .keys()
-            .any(|name| name.starts_with("model.language_model."))
-        {
+        // Newer multimodal checkpoints nest the language model and the vision encoder: Qwen3-VL's
+        // `model.language_model.*` is where `model.*` would be and `model.visual.*` where
+        // `visual.*` would; InternVL's `language_model.model.*` and `language_model.lm_head` are
+        // `model.*` and `lm_head`.
+        let nested = |name: &str| {
+            name.starts_with("model.language_model.") || name.starts_with("language_model.model.")
+        };
+        if st.tensors.keys().any(|name| nested(name)) {
             st.tensors = std::mem::take(&mut st.tensors)
                 .into_iter()
                 .map(|(name, entry)| {
-                    let name = match (
-                        name.strip_prefix("model.language_model."),
-                        name.strip_prefix("model.visual."),
-                    ) {
-                        (Some(rest), _) => format!("model.{rest}"),
-                        (_, Some(rest)) => format!("visual.{rest}"),
-                        _ => name,
+                    let name = if let Some(rest) = name.strip_prefix("model.language_model.") {
+                        format!("model.{rest}")
+                    } else if let Some(rest) = name.strip_prefix("model.visual.") {
+                        format!("visual.{rest}")
+                    } else if let Some(rest) = name.strip_prefix("language_model.") {
+                        rest.to_string()
+                    } else {
+                        name
                     };
                     (name, entry)
                 })

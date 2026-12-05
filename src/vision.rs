@@ -30,6 +30,13 @@ pub struct Preprocessor {
     pub merge_size: usize,
     pub mean: [f32; 3],
     pub std: [f32; 3],
+    /// Resize every picture to this height and width, whatever its shape (InternVL), instead
+    /// of to the nearest whole number of blocks within the pixel limits.
+    pub fixed: Option<(usize, usize)>,
+    /// With `fixed`: cut a picture into between this many tiles of that size, in the grid
+    /// closest to its shape, plus the whole picture as one more if there's more than one (as
+    /// InternVL's processor does).
+    pub tiles: Option<(usize, usize)>,
 }
 
 impl Preprocessor {
@@ -71,6 +78,14 @@ impl Preprocessor {
         // Newer files say `size: {shortest_edge, longest_edge}` for the pixel limits.
         let size = &json["size"];
         Ok(Self {
+            tiles: json["crop_to_patches"]
+                .as_bool()
+                .unwrap_or(false)
+                .then(|| (number("min_patches", 1), number("max_patches", 12))),
+            fixed: match (size["height"].as_u64(), size["width"].as_u64()) {
+                (Some(h), Some(w)) => Some((h as usize, w as usize)),
+                _ => None,
+            },
             min_pixels: (json["min_pixels"].as_u64())
                 .or(size["shortest_edge"].as_u64())
                 .map_or(56 * 56, |v| v as usize),
@@ -87,14 +102,20 @@ impl Preprocessor {
 
     /// Turn an image into patches for the vision encoder.
     pub fn prepare(&self, picture: &Picture) -> Result<Patches> {
+        if let (Some(size), Some(range)) = (self.fixed, self.tiles) {
+            return Ok(self.prepare_tiles(picture, size, range));
+        }
         let factor = self.patch_size * self.merge_size;
-        let (height, width) = smart_resize(
-            picture.height,
-            picture.width,
-            factor,
-            self.min_pixels,
-            self.max_pixels,
-        )?;
+        let (height, width) = match self.fixed {
+            Some(size) => size,
+            None => smart_resize(
+                picture.height,
+                picture.width,
+                factor,
+                self.min_pixels,
+                self.max_pixels,
+            )?,
+        };
         let resized;
         let picture = match (height, width) == (picture.height, picture.width) {
             true => picture,
@@ -104,6 +125,33 @@ impl Preprocessor {
             }
         };
         Ok(self.patchify(picture))
+    }
+
+    /// Cut a picture into tiles (see [`Self::tiles`]): its patches tile by tile, as frames.
+    fn prepare_tiles(
+        &self,
+        picture: &Picture,
+        (height, width): (usize, usize),
+        (min, max): (usize, usize),
+    ) -> Patches {
+        let (columns, rows) = tile_grid(picture.height, picture.width, height, width, min, max);
+        let canvas = resize(picture, columns * width, rows * height);
+        let mut tiles: Vec<Picture> = Vec::with_capacity(columns * rows + 1);
+        for row in 0..rows {
+            for column in 0..columns {
+                let mut rgb = Vec::with_capacity(width * height * 3);
+                for y in row * height..(row + 1) * height {
+                    let at = (y * canvas.width + column * width) * 3;
+                    rgb.extend_from_slice(&canvas.rgb[at..at + width * 3]);
+                }
+                tiles.push(Picture { width, height, rgb });
+            }
+        }
+        if tiles.len() > 1 {
+            tiles.push(resize(picture, width, height));
+        }
+        let frames: Vec<&Picture> = tiles.iter().collect();
+        self.patchify_frames(&frames)
     }
 
     /// Normalize an image whose sides are whole numbers of blocks, and lay out its patches.
@@ -228,6 +276,12 @@ pub struct ImageInput {
     pub merge: usize,
     /// Qwen2.5-VL: how far apart in time position two frames a second apart are.
     pub tokens_per_second: f32,
+    /// The tokens around each picture's (InternVL's `<img>` and `</img>`), if the processor
+    /// adds them rather than the chat template.
+    pub wrap: Option<(u32, u32)>,
+    /// The language model has plain positions, not multimodal RoPE (InternVL): a picture's
+    /// tokens count up one at a time like text.
+    pub plain_positions: bool,
 }
 
 impl ImageInput {
@@ -236,9 +290,33 @@ impl ImageInput {
         let Some(vision) = &config.vision_config else {
             return Ok(None);
         };
+        let mut preprocessor = Preprocessor::load(dir)?;
+        let internvit = vision.kind == VisionKind::InternVit;
+        let mut wrap = None;
+        if internvit {
+            // Its preprocessor's file says nothing about patches.
+            preprocessor.patch_size = vision.patch_size;
+            preprocessor.temporal_patch_size = vision.temporal_patch_size;
+            preprocessor.merge_size = vision.spatial_merge_size;
+            // Its processor cuts pictures into tiles whatever the file says.
+            preprocessor.tiles.get_or_insert((1, 12));
+            let tokenizer = crate::tokenizer::Tokenizer::load(dir)?;
+            let id = |text: &str| -> Result<u32> {
+                match tokenizer.encode(text, false)[..] {
+                    [id] => Ok(id),
+                    _ => bail!("the tokenizer has no {text} token"),
+                }
+            };
+            wrap = Some((id("<img>")?, id("</img>")?));
+        }
         Ok(Some(Self {
-            preprocessor: Preprocessor::load(dir)?,
-            video: Preprocessor::load_video(dir, vision.kind)?,
+            wrap,
+            plain_positions: internvit,
+            video: match internvit {
+                true => preprocessor.clone(),
+                false => Preprocessor::load_video(dir, vision.kind)?,
+            },
+            preprocessor,
             kind: vision.kind,
             image_token: config
                 .image_token_id
@@ -263,6 +341,10 @@ impl ImageInput {
 
     /// Cut a video's frames (each an image file's bytes) into patches.
     pub fn prepare_video(&self, frames: &[Vec<u8>], fps: f64) -> Result<Patches> {
+        ensure!(
+            self.kind != VisionKind::InternVit,
+            "this model reads pictures but not videos yet"
+        );
         ensure!(
             self.video_token.is_some(),
             "this model's config.json has no video_token_id"
@@ -416,6 +498,41 @@ impl Patches {
             })
             .collect()
     }
+}
+
+/// How many tiles across and down to cut a picture into, as transformers' GOT-OCR2 processor
+/// (which InternVL's uses) chooses them: of the grids of `min` to `max` tiles, fewest first, the
+/// one whose shape is closest to the picture's; on a tie, the later one while the picture's area
+/// is more than half the grid's.
+pub fn tile_grid(
+    height: usize,
+    width: usize,
+    tile_height: usize,
+    tile_width: usize,
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let mut grids = Vec::new();
+    for columns in 1..=max {
+        for rows in 1..=max {
+            if (min..=max).contains(&(columns * rows)) {
+                grids.push((columns, rows));
+            }
+        }
+    }
+    grids.sort_by_key(|&(c, r)| c * r);
+    let aspect = width as f64 / height as f64;
+    let area = (width * height) as f64;
+    let (mut best, mut best_diff) = ((1, 1), f64::INFINITY);
+    for (c, r) in grids {
+        let diff = (aspect - c as f64 / r as f64).abs();
+        if diff < best_diff {
+            (best, best_diff) = ((c, r), diff);
+        } else if diff == best_diff && area > 0.5 * (tile_height * tile_width * c * r) as f64 {
+            best = (c, r);
+        }
+    }
+    best
 }
 
 /// The size to resize an image to, as transformers' Qwen2-VL processor works it out: both sides
@@ -612,16 +729,25 @@ fn erf(x: f64) -> f64 {
 /// A norm in the vision encoder: RMS (Qwen2.5-VL) or LayerNorm with a bias (the others).
 pub enum Norm {
     Rms(Vec<f32>),
-    Layer { weight: Vec<f32>, bias: Vec<f32> },
+    Layer {
+        weight: Vec<f32>,
+        bias: Vec<f32>,
+        eps: f32,
+    },
 }
 
 impl Norm {
     fn load(st: &SafeTensors, name: &str, len: usize, layer: bool) -> Result<Self> {
+        Self::load_eps(st, name, len, layer, EPS)
+    }
+
+    fn load_eps(st: &SafeTensors, name: &str, len: usize, layer: bool, eps: f32) -> Result<Self> {
         let weight = st.load(&format!("{name}.weight"), &[len])?;
         Ok(match layer {
             true => Self::Layer {
                 weight,
                 bias: st.load(&format!("{name}.bias"), &[len])?,
+                eps,
             },
             false => Self::Rms(weight),
         })
@@ -630,14 +756,14 @@ impl Norm {
     fn num_params(&self) -> usize {
         match self {
             Self::Rms(weight) => weight.len(),
-            Self::Layer { weight, bias } => weight.len() + bias.len(),
+            Self::Layer { weight, bias, .. } => weight.len() + bias.len(),
         }
     }
 
     fn apply(&self, pool: &Pool, out: &mut [f32], x: &[f32]) {
         match self {
             Self::Rms(weight) => rmsnorm(pool, out, x, weight, EPS),
-            Self::Layer { weight, bias } => layer_norm(pool, out, x, weight, bias, EPS),
+            Self::Layer { weight, bias, eps } => layer_norm(pool, out, x, weight, bias, *eps),
         }
     }
 }
@@ -684,7 +810,8 @@ enum Mlp {
     },
 }
 
-/// One layer of the vision encoder.
+/// One layer of the vision encoder. (InternViT's layer scales are folded into `proj` and the
+/// MLP's second matrix.)
 struct Block {
     norm1: Norm,
     qkv: Linear,
@@ -694,11 +821,13 @@ struct Block {
 }
 
 /// What turns each block of patches into a token for the language model: a norm, over each
-/// patch or (Qwen3-VL's DeepStack mergers) over the whole block, then `fc2(gelu(fc1(x)))`.
+/// patch or (Qwen3-VL's DeepStack mergers, InternVL's projector) over the whole block, then
+/// `fc2(gelu(fc1(x)))`, `fc1` being `mid` wide.
 struct Merger {
     norm: Norm,
     fc1: Linear,
     fc2: Linear,
+    mid: usize,
 }
 
 impl Merger {
@@ -712,7 +841,7 @@ impl Merger {
         let mut normed = vec![0.0; x.len()];
         self.norm.apply(pool, &mut normed, x);
         let tokens = x.len() / merged;
-        let mut hidden = vec![0.0; tokens * merged];
+        let mut hidden = vec![0.0; tokens * self.mid];
         self.fc1.forward(pool, &mut hidden, &mut scratch, &normed);
         hidden.iter_mut().for_each(|v| *v = gelu(*v));
         let mut out = vec![0.0; tokens * out_dim];
@@ -744,15 +873,25 @@ impl VisionConfig {
                 merger: ["merger.norm", "merger.linear_fc1", "merger.linear_fc2"],
                 mlp: &["linear_fc1", "linear_fc2"],
             },
+            VisionKind::InternVit => Names {
+                merger: [
+                    "multi_modal_projector.layer_norm",
+                    "multi_modal_projector.linear_1",
+                    "multi_modal_projector.linear_2",
+                ],
+                mlp: &["fc1", "fc2"],
+            },
         }
     }
 }
 
-/// A Qwen VL model's vision encoder, on the CPU (see the module's documentation).
+/// A vision-language model's vision encoder, on the CPU (see the module's documentation).
 pub struct VisionEncoder {
     config: VisionConfig,
     patch_embed: Linear,
     patch_bias: Option<Vec<f32>>,
+    /// InternViT's class token, which goes before the patches (and is dropped at the end).
+    cls: Option<Vec<f32>>,
     /// Qwen3-VL's learned position embeddings, a square grid of `[side * side, d]`.
     pos_embed: Option<Vec<f32>>,
     blocks: Vec<Block>,
@@ -765,6 +904,9 @@ pub const EPS: f32 = 1e-6;
 
 impl VisionEncoder {
     pub fn load(st: &SafeTensors, config: &VisionConfig) -> Result<Self> {
+        if config.kind == VisionKind::InternVit {
+            return Self::load_internvit(st, config);
+        }
         let c = config;
         let (d, inner) = (c.hidden_size, c.intermediate_size);
         let patch_len = c.patch_len();
@@ -821,6 +963,7 @@ impl VisionEncoder {
                 norm: Norm::load(st, &norm, norm_len, layer)?,
                 fc1: Linear::load(st, &fc1, merged, merged)?,
                 fc2: Linear::load(st, &fc2, c.out_hidden_size, merged)?,
+                mid: merged,
             })
         };
         let deepstack = (0..c.deepstack_visual_indexes.len())
@@ -840,10 +983,77 @@ impl VisionEncoder {
             config: config.clone(),
             patch_embed,
             patch_bias,
+            cls: None,
             pos_embed,
             blocks,
             merger: merger(names.merger.map(|n| format!("visual.{n}")), d)?,
             deepstack,
+        })
+    }
+
+    /// InternVL's InternViT and projector (see [`VisionKind::InternVit`]).
+    fn load_internvit(st: &SafeTensors, c: &VisionConfig) -> Result<Self> {
+        let (d, inner) = (c.hidden_size, c.intermediate_size);
+        let patch_len = c.patch_len();
+        let e = "vision_tower.embeddings";
+        let name = format!("{e}.patch_embeddings.projection.weight");
+        let patch_embed = Linear::from_part(
+            &st.load(&name, &[d, c.in_channels, c.patch_size, c.patch_size])?,
+            &[],
+            d,
+            patch_len,
+        );
+        let positions = st
+            .shape(&format!("{e}.position_embeddings"))
+            .context("InternViT has no position embeddings")?
+            .iter()
+            .product::<usize>()
+            / d;
+        let eps = c.norm_eps;
+        let blocks = (0..c.depth)
+            .map(|i| {
+                let p = format!("vision_tower.encoder.layer.{i}");
+                let attn = |n: &str| format!("{p}.attention.{n}");
+                // The layer scales multiply what each block adds to the residual stream.
+                let scale_1 = st.load(&format!("{p}.lambda_1"), &[d])?;
+                let scale_2 = st.load(&format!("{p}.lambda_2"), &[d])?;
+                Ok(Block {
+                    norm1: Norm::load_eps(st, &format!("{p}.layernorm_before"), d, true, eps)?,
+                    qkv: Linear::stacked(
+                        st,
+                        &[attn("q_proj"), attn("k_proj"), attn("v_proj")],
+                        d,
+                        d,
+                        &[],
+                    )?,
+                    proj: Linear::stacked(st, &[attn("projection_layer")], d, d, &[&scale_1])?,
+                    norm2: Norm::load_eps(st, &format!("{p}.layernorm_after"), d, true, eps)?,
+                    mlp: Mlp::Plain {
+                        fc1: Linear::load(st, &format!("{p}.mlp.fc1"), inner, d)?,
+                        fc2: Linear::stacked(st, &[format!("{p}.mlp.fc2")], d, inner, &[&scale_2])?,
+                        quick: false,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let merged = d * c.spatial_merge_size * c.spatial_merge_size;
+        let out = c.out_hidden_size;
+        let [norm, fc1, fc2] = c.names().merger;
+        Ok(Self {
+            config: c.clone(),
+            patch_embed,
+            patch_bias: Some(st.load(&format!("{e}.patch_embeddings.projection.bias"), &[d])?),
+            cls: Some(st.load(&format!("{e}.cls_token"), &[1, 1, d])?),
+            pos_embed: Some(st.load(&format!("{e}.position_embeddings"), &[1, positions, d])?),
+            blocks,
+            // nn.LayerNorm's default epsilon.
+            merger: Merger {
+                norm: Norm::load_eps(st, norm, merged, true, 1e-5)?,
+                fc1: Linear::load(st, fc1, out, merged)?,
+                fc2: Linear::load(st, fc2, out, out)?,
+                mid: out,
+            },
+            deepstack: Vec::new(),
         })
     }
 
@@ -852,6 +1062,7 @@ impl VisionEncoder {
             + self.deepstack.iter().map(Merger::num_params).sum::<usize>()
             + self.patch_embed.num_params()
             + self.patch_bias.as_ref().map_or(0, Vec::len)
+            + self.cls.as_ref().map_or(0, Vec::len)
             + self.pos_embed.as_ref().map_or(0, Vec::len)
             + (self.blocks.iter())
                 .map(|b| {
@@ -873,6 +1084,9 @@ impl VisionEncoder {
     /// embedding, then its DeepStack features if any), in the order of its blocks of patches
     /// (rows of blocks, top to bottom, frame by frame).
     pub fn encode(&self, pool: &Pool, patches: &Patches) -> Result<Vec<f32>> {
+        if self.config.kind == VisionKind::InternVit {
+            return self.encode_internvit(pool, patches);
+        }
         let c = &self.config;
         let (d, heads) = (c.hidden_size, c.num_heads);
         let head_dim = d / heads;
@@ -970,6 +1184,116 @@ impl VisionEncoder {
         }
         Ok(unorder(&order, &joined))
     }
+}
+
+impl VisionEncoder {
+    /// InternViT: the class token and the patches, with their learned positions, through layers
+    /// that look across all of them without RoPE; then the class token is dropped and each
+    /// block of patches goes through the projector.
+    fn encode_internvit(&self, pool: &Pool, patches: &Patches) -> Result<Vec<f32>> {
+        // Each tile on its own.
+        let [tiles, h, w] = patches.grid;
+        if tiles > 1 {
+            let len = patches.values.len() / tiles;
+            let mut out = Vec::new();
+            for values in patches.values.chunks(len) {
+                let tile = Patches::new(values.to_vec(), [1, h, w]);
+                out.extend(self.encode_internvit(pool, &tile)?);
+            }
+            return Ok(out);
+        }
+        let c = &self.config;
+        let (d, heads) = (c.hidden_size, c.num_heads);
+        let unit = c.spatial_merge_size * c.spatial_merge_size;
+        let Layout { order, input, .. } = layout(c, patches)?;
+        let n = input.len() / c.patch_len();
+        let rows = n + 1;
+        let mut scratch = Vec::new();
+        let mut x = vec![0.0; rows * d];
+        self.patch_embed
+            .forward(pool, &mut x[d..], &mut scratch, &input);
+        if let Some(bias) = &self.patch_bias {
+            crate::ops::add_bias(&mut x[d..], bias);
+        }
+        x[..d].copy_from_slice(self.cls.as_ref().expect("loaded with InternViT"));
+        let table = self.pos_embed.as_ref().expect("loaded with InternViT");
+        add_rows(
+            pool,
+            &mut x,
+            &internvit_positions(table, d, patches.grid, c.spatial_merge_size)?,
+            d,
+        );
+        let mut normed = vec![0.0; rows * d];
+        let mut qkv = vec![0.0; rows * 3 * d];
+        let (mut q, mut k, mut v) = (
+            vec![0.0; rows * d],
+            vec![0.0; rows * d],
+            vec![0.0; rows * d],
+        );
+        let mut attended = vec![0.0; rows * d];
+        let mut added = vec![0.0; rows * d];
+        let inner = c.intermediate_size;
+        let mut hidden = vec![0.0; rows * inner];
+        let whole = [0, rows];
+        for block in &self.blocks {
+            block.norm1.apply(pool, &mut normed, &x);
+            block.qkv.forward(pool, &mut qkv, &mut scratch, &normed);
+            for i in 0..rows {
+                let row = &qkv[i * 3 * d..(i + 1) * 3 * d];
+                q[i * d..(i + 1) * d].copy_from_slice(&row[..d]);
+                k[i * d..(i + 1) * d].copy_from_slice(&row[d..2 * d]);
+                v[i * d..(i + 1) * d].copy_from_slice(&row[2 * d..]);
+            }
+            segment_attention(pool, &mut attended, (&q, &k, &v), heads, &whole);
+            block
+                .proj
+                .forward(pool, &mut added, &mut scratch, &attended);
+            add_rows(pool, &mut x, &added, d);
+            block.norm2.apply(pool, &mut normed, &x);
+            let Mlp::Plain { fc1, fc2, .. } = &block.mlp else {
+                unreachable!("InternViT's MLPs are plain")
+            };
+            fc1.forward(pool, &mut hidden, &mut scratch, &normed);
+            pool.for_chunks(&mut hidden, inner, 1, |_, row| {
+                row.iter_mut().for_each(|v| *v = gelu(*v));
+            });
+            fc2.forward(pool, &mut added, &mut scratch, &hidden);
+            add_rows(pool, &mut x, &added, d);
+        }
+        let out = self
+            .merger
+            .apply(pool, &x[d..], d * unit, c.out_hidden_size);
+        Ok(unorder(&order, &out))
+    }
+}
+
+/// InternViT's learned position embeddings for the class token and then each patch of `grid`
+/// in the order of its blocks of patches, `[1 + patches, d]`. The table is for one square grid,
+/// which pictures are resized to fit.
+pub fn internvit_positions(
+    table: &[f32],
+    d: usize,
+    grid: [usize; 3],
+    merge: usize,
+) -> Result<Vec<f32>> {
+    let side = (((table.len() / d) - 1) as f64).sqrt() as usize;
+    let [frames, h, w] = grid;
+    ensure!(
+        frames == 1 && h == side && w == side,
+        "InternViT takes {side} x {side} patches, not {h} x {w}"
+    );
+    let mut out = table[..d].to_vec();
+    for by in 0..h / merge {
+        for bx in 0..w / merge {
+            for iy in 0..merge {
+                for ix in 0..merge {
+                    let (row, col) = (by * merge + iy, bx * merge + ix);
+                    out.extend_from_slice(&table[(1 + row * side + col) * d..][..d]);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Qwen3-VL's learned position embeddings for each patch of a `grid`, in the order of its
@@ -1231,6 +1555,8 @@ mod tests {
             merge_size: 2,
             mean: [0.0; 3],
             std: [1.0; 3],
+            fixed: None,
+            tiles: None,
         }
     }
 
@@ -1282,6 +1608,18 @@ mod tests {
         assert_eq!(wide, vec![0.0, 0.5, 1.0, 1.5, 2.0]);
         let blocks = position_embeddings(&table, 1, [1, 2, 2], 2);
         assert_eq!(blocks, vec![0.0, 2.0, 20.0, 22.0]);
+    }
+
+    #[test]
+    fn tiles_follow_the_pictures_shape() {
+        // 4:3 is exactly 4 x 3 tiles of 12 at most.
+        assert_eq!(tile_grid(336, 448, 448, 448, 1, 12), (4, 3));
+        assert_eq!(tile_grid(448, 448, 448, 448, 1, 12), (1, 1));
+        // A tie between 1 x 1, 2 x 2 and 3 x 3: more tiles while the picture is over half
+        // their area.
+        assert_eq!(tile_grid(1000, 1000, 448, 448, 1, 12), (3, 3));
+        assert_eq!(tile_grid(2000, 1000, 448, 448, 1, 12), (2, 4));
+        assert_eq!(tile_grid(600, 300, 448, 448, 1, 12), (1, 2));
     }
 
     #[test]

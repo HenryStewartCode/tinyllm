@@ -1,4 +1,4 @@
-"""Check a vision-language model (Qwen2-VL, Qwen2.5-VL, Qwen3-VL) on a prompt with an image or a
+"""Check a vision-language model (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, InternVL) on a prompt with an image or a
 video: the prompt's tokens, the logits at every position and a greedy reply, against transformers
 in 32 bits.
 
@@ -68,7 +68,8 @@ if video:
     grid = inputs["video_grid_thw"][0].tolist()
 else:
     inputs = processor(text=[prompt], images=[image], return_tensors="pt")
-    grid = inputs["image_grid_thw"][0].tolist()
+    # InternVL has no grid: a picture is always one square of patches.
+    grid = inputs["image_grid_thw"][0].tolist() if "image_grid_thw" in inputs else list(inputs["pixel_values"].shape)
 model = AutoModelForImageTextToText.from_pretrained(model_dir, dtype=torch.float32).eval()
 with torch.no_grad():
     reference = model(**inputs).logits[0].numpy()
@@ -79,8 +80,10 @@ with torch.no_grad():
     # Its reply appended to the prompt, for comparing logits along the same reply below.
     full = torch.cat([inputs["input_ids"], torch.tensor([generated])], dim=1)
     extra = {k: v for k, v in inputs.items() if k not in ("input_ids", "attention_mask", "mm_token_type_ids")}
-    types = torch.cat([inputs["mm_token_type_ids"], torch.zeros(1, len(generated), dtype=inputs["mm_token_type_ids"].dtype)], dim=1)
-    along = model(input_ids=full, attention_mask=torch.ones_like(full), mm_token_type_ids=types, **extra).logits[0].numpy()
+    if "mm_token_type_ids" in inputs:
+        types = inputs["mm_token_type_ids"]
+        extra["mm_token_type_ids"] = torch.cat([types, torch.zeros(1, len(generated), dtype=types.dtype)], dim=1)
+    along = model(input_ids=full, attention_mask=torch.ones_like(full), **extra).logits[0].numpy()
 placeholder = model.config.video_token_id if video else model.config.image_token_id
 del model
 import gc; gc.collect()

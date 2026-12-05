@@ -30,6 +30,7 @@ const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "qwen2_vl",
     "qwen3_vl",
     "jamba",
+    "internvl",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,6 +124,9 @@ pub struct Config {
     pub image_token_id: Option<u32>,
     /// The token that stands for one piece of a video.
     pub video_token_id: Option<u32>,
+    /// InternVL: how much each side of the patch grid shrinks before the projector (0.5: each
+    /// 2×2 block of patches becomes one token).
+    downsample_ratio: Option<f64>,
     /// The tokens around each image or video (and, for Qwen3-VL, each frame of a video).
     pub vision_start_token_id: Option<u32>,
     pub vision_end_token_id: Option<u32>,
@@ -319,6 +323,10 @@ pub enum VisionKind {
     /// "DeepStack" features from some of its layers, which the language model adds to its
     /// residual stream after its first few layers.
     Qwen3,
+    /// InternVL's InternViT: a ViT with a class token, learned position embeddings, no RoPE,
+    /// attention across the whole picture, and layer scales; its tokens are 2×2 blocks of
+    /// patches through a projector (LayerNorm, two layers with GELU between).
+    InternVit,
 }
 
 /// A vision-language model's image encoder (see [`crate::vision`]), from `vision_config`, whose
@@ -349,19 +357,31 @@ pub struct VisionConfig {
     pub deepstack_visual_indexes: Vec<usize>,
     /// Qwen2.5-VL: how far apart in time position two frames a second apart are.
     pub tokens_per_second: Option<f32>,
+    /// The epsilon of the encoder's own norms.
+    pub norm_eps: f32,
+    /// What this vision encoder has that isn't supported (InternViT-6B's RMS norms and query and
+    /// key norms), if anything.
+    pub unsupported: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RawVisionConfig {
+    #[serde(alias = "num_hidden_layers")]
     depth: usize,
     hidden_size: usize,
+    model_type: Option<String>,
+    layer_norm_eps: Option<f32>,
+    norm_type: Option<String>,
+    use_qk_norm: Option<bool>,
     /// Qwen2-VL calls the encoder's width this, and `hidden_size` the output's.
     embed_dim: Option<usize>,
     mlp_ratio: Option<f64>,
     intermediate_size: Option<usize>,
+    #[serde(alias = "num_attention_heads")]
     num_heads: usize,
     out_hidden_size: Option<usize>,
-    patch_size: Option<usize>,
+    /// A number, or (InternViT) `[height, width]`.
+    patch_size: Option<Value>,
     spatial_merge_size: Option<usize>,
     temporal_patch_size: Option<usize>,
     #[serde(alias = "in_chans")]
@@ -377,9 +397,17 @@ struct RawVisionConfig {
 impl From<RawVisionConfig> for VisionConfig {
     fn from(raw: RawVisionConfig) -> Self {
         let kind = match (raw.embed_dim, &raw.deepstack_visual_indexes) {
+            _ if raw.model_type.as_deref() == Some("internvl_vision") => VisionKind::InternVit,
             (Some(_), _) => VisionKind::Qwen2,
             (None, Some(_)) => VisionKind::Qwen3,
             (None, None) => VisionKind::Qwen25,
+        };
+        let patch_size = match &raw.patch_size {
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(14) as usize,
+            Some(Value::Array(sides)) => {
+                sides.first().and_then(Value::as_u64).unwrap_or(14) as usize
+            }
+            _ => 14,
         };
         let (hidden, out) = match raw.embed_dim {
             Some(embed) => (embed, raw.hidden_size),
@@ -398,15 +426,25 @@ impl From<RawVisionConfig> for VisionConfig {
             intermediate_size: intermediate,
             num_heads: raw.num_heads,
             out_hidden_size: out,
-            patch_size: raw.patch_size.unwrap_or(14),
+            patch_size,
             spatial_merge_size: raw.spatial_merge_size.unwrap_or(2),
-            temporal_patch_size: raw.temporal_patch_size.unwrap_or(2),
+            // InternViT's patches are of one picture, not two frames.
+            temporal_patch_size: match kind {
+                VisionKind::InternVit => 1,
+                _ => raw.temporal_patch_size.unwrap_or(2),
+            },
             in_channels: raw.in_channels.unwrap_or(3),
             window_size: raw.window_size.unwrap_or(112),
             fullatt_block_indexes: raw.fullatt_block_indexes,
             num_position_embeddings: raw.num_position_embeddings.unwrap_or(0),
             deepstack_visual_indexes: raw.deepstack_visual_indexes.unwrap_or_default(),
             tokens_per_second: raw.tokens_per_second,
+            norm_eps: raw.layer_norm_eps.unwrap_or(1e-6),
+            unsupported: match (raw.norm_type.as_deref(), raw.use_qk_norm) {
+                (Some("rms_norm"), _) => Some("RMS norms".to_string()),
+                (_, Some(true)) => Some("query and key norms".to_string()),
+                _ => None,
+            },
         }
     }
 }
@@ -417,7 +455,7 @@ impl VisionConfig {
         self.kind == VisionKind::Qwen25 && !self.fullatt_block_indexes.contains(&l)
     }
 
-    /// LayerNorms with biases (Qwen2-VL, Qwen3-VL) rather than RMS norms.
+    /// LayerNorms with biases (all but Qwen2.5-VL) rather than RMS norms.
     pub fn layer_norms(&self) -> bool {
         self.kind != VisionKind::Qwen25
     }
@@ -576,8 +614,16 @@ impl Config {
             .with_context(|| format!("reading {}", path.display()))?;
         let json: Value =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        let config: Config = serde_json::from_value(flatten_text_config(json))
+        let mut config: Config = serde_json::from_value(flatten_text_config(json))
             .with_context(|| format!("parsing {}", path.display()))?;
+        // InternVL says how its vision encoder's output is shaped outside `vision_config`.
+        let (width, ratio) = (config.hidden_size, config.downsample_ratio);
+        if let Some(vision) = &mut config.vision_config
+            && vision.kind == VisionKind::InternVit
+        {
+            vision.out_hidden_size = width;
+            vision.spatial_merge_size = (1.0 / ratio.unwrap_or(0.5)).round() as usize;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -628,6 +674,13 @@ impl Config {
                     method.unwrap_or("this kind of")
                 ),
             }
+        }
+        if let Some(what) = self
+            .vision_config
+            .as_ref()
+            .and_then(|v| v.unsupported.as_ref())
+        {
+            bail!("this vision encoder's {what} aren't supported yet");
         }
         self.architecture()?;
         Ok(())
@@ -1101,8 +1154,10 @@ impl Config {
         if let Some(scaling) = scaling {
             let factor = scaling.factor.unwrap_or(1.0);
             match scaling.kind() {
-                // Multimodal RoPE turns at the usual speeds (see `mrope`).
-                "default" | "mrope" => {}
+                // Multimodal RoPE turns at the usual speeds (see `mrope`). Dynamic NTK scaling
+                // only changes them past `max_position_embeddings`, which is as long as a
+                // sequence gets unless --ctx-size asks for more.
+                "default" | "mrope" | "dynamic" => {}
                 "linear" => inv_freq.iter_mut().for_each(|f| *f /= factor),
                 "llama3" => {
                     // Llama 3.1+: slow down the low-frequency pairs, leave the high-frequency

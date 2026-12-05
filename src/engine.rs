@@ -138,8 +138,14 @@ impl Multimodal {
                 },
             );
             let mut place = |prompt: &mut Vec<u32>, patches: crate::vision::Patches, step: f32| {
+                if let Some((open, _)) = input.wrap {
+                    prompt.push(open);
+                }
                 let (start, count) = (prompt.len(), patches.tokens(merge));
                 prompt.extend((0..count).map(|i| Self::stand_in(patches.hash, i)));
+                if let Some((_, close)) = input.wrap {
+                    prompt.push(close);
+                }
                 images.push(ImagePart {
                     start,
                     tokens: count,
@@ -172,7 +178,12 @@ impl Multimodal {
                 _ => place(&mut prompt, patches, 1.0),
             }
         }
-        let multimodal = Self::new(prompt.len(), images, merge);
+        let mut multimodal = Self::new(prompt.len(), images, merge);
+        if input.plain_positions {
+            // Every token one on from the last, pictures' too.
+            multimodal.positions = (0..prompt.len() as u32).map(|p| [p; 3]).collect();
+            multimodal.delta = 0;
+        }
         Ok((prompt, multimodal))
     }
 
@@ -2542,6 +2553,8 @@ mod tests {
             merge_size: 2,
             mean: [0.0; 3],
             std: [1.0; 3],
+            fixed: None,
+            tiles: None,
         };
         crate::vision::ImageInput {
             preprocessor: preprocessor.clone(),
@@ -2553,6 +2566,8 @@ mod tests {
             vision_end: Some(2),
             merge: 2,
             tokens_per_second: 2.0,
+            wrap: None,
+            plain_positions: false,
         }
     }
 
@@ -2602,6 +2617,29 @@ mod tests {
             })
             .unwrap();
         assert!(Multimodal::expand(&tokens, &input, vec![picture], &|_| vec![]).is_err());
+    }
+
+    #[test]
+    fn wrapped_pictures_count_up_like_text() {
+        // InternVL: the picture's tokens between `<img>` and `</img>`, positions one by one.
+        let mut input = media_input(crate::config::VisionKind::InternVit);
+        input.wrap = Some((20, 21));
+        input.plain_positions = true;
+        let picture = input
+            .preprocessor
+            .prepare(&crate::vision::Picture {
+                width: 8,
+                height: 4,
+                rgb: vec![0; 96],
+            })
+            .unwrap();
+        let (prompt, m) =
+            Multimodal::expand(&[5, 10, 6], &input, vec![picture], &|_| vec![]).unwrap();
+        assert_eq!(prompt.len(), 2 + 2 + 2);
+        assert_eq!((prompt[1], prompt[4]), (20, 21));
+        assert_eq!(m.images[0].start, 2);
+        assert_eq!(m.positions, (0..6).map(|p| [p; 3]).collect::<Vec<_>>());
+        assert_eq!(m.delta, 0);
     }
 
     #[test]

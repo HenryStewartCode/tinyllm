@@ -114,6 +114,38 @@ impl Linear {
         self.weight.len() + self.bias.as_ref().map_or(0, Vec::len)
     }
 
+    /// Several layers' matrices (each `[rows_i, cols]`, with a bias of `rows_i` if it has one),
+    /// one under the other, as one layer; each row of the first `scales.len()` layers (one
+    /// scale vector per layer, empty for none) multiplied by its scale, bias too.
+    pub(crate) fn stacked(
+        st: &SafeTensors,
+        names: &[String],
+        rows: usize,
+        cols: usize,
+        scales: &[&[f32]],
+    ) -> Result<Self> {
+        let (mut weight, mut bias) = (Vec::new(), Vec::new());
+        for (i, name) in names.iter().enumerate() {
+            let mut w = st.load(&format!("{name}.weight"), &[rows, cols])?;
+            let mut b = match st.contains(&format!("{name}.bias")) {
+                true => st.load(&format!("{name}.bias"), &[rows])?,
+                false => vec![0.0; rows],
+            };
+            if let Some(scale) = scales.get(i).filter(|s| !s.is_empty()) {
+                for (r, &f) in scale.iter().enumerate() {
+                    w[r * cols..(r + 1) * cols].iter_mut().for_each(|v| *v *= f);
+                    b[r] *= f;
+                }
+            }
+            weight.extend(w);
+            bias.extend(b);
+        }
+        Ok(Self {
+            weight: Matrix::from_rows(&weight, names.len() * rows, cols),
+            bias: Some(bias),
+        })
+    }
+
     /// One of several matrices stored together in one tensor, `[count, rows, cols]` (or one
     /// piece of such a matrix), taken from `values`, which are bfloat16 if `half` is.
     pub(crate) fn from_part(full: &[f32], half: &[u16], rows: usize, cols: usize) -> Self {
