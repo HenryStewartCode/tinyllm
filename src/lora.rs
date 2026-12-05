@@ -272,15 +272,22 @@ impl Adapters {
         self.names.len() as u16
     }
 
-    /// Stop offering adapter `name`. Returns whether there was one.
-    pub fn remove(&mut self, name: &str) -> bool {
-        match self.find(name) {
-            Some(number) => {
-                self.names[number as usize - 1] = None;
-                true
-            }
-            None => false,
-        }
+    /// Stop offering adapter `name`. Returns its number, if there was one.
+    pub fn remove(&mut self, name: &str) -> Option<u16> {
+        let number = self.find(name)?;
+        self.names[number as usize - 1] = None;
+        Some(number)
+    }
+}
+
+/// Where adapter `number` (0 for none) is among the adapters held, `numbers`: 1 for the first.
+pub fn adapter_slot(numbers: &[u16], number: u16) -> u32 {
+    match number {
+        0 => 0,
+        _ => match numbers.iter().position(|&n| n == number) {
+            Some(index) => index as u32 + 1,
+            None => panic!("there's no adapter {number}"),
+        },
     }
 }
 

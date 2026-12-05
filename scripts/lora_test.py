@@ -1,8 +1,11 @@
 """Check LoRA adapters through the server: requests choosing different adapters (and none) in the
 same batches get exactly the replies they get alone, a prompt cached for one adapter isn't reused
-for another, and each way of choosing an adapter works.
+for another, and each way of choosing an adapter works. Given ADAPTER_1's directory too, it then
+unloads ADAPTER_1 (which frees its memory once no request uses it): requests for it fail, ADAPTER_2
+still gives the same replies, and the same files loaded again under another name give ADAPTER_1's
+replies.
 
-usage: lora_test.py BASE_URL ADAPTER_1 ADAPTER_2   (the names the server was given with --lora)"""
+usage: lora_test.py BASE_URL ADAPTER_1 ADAPTER_2 [ADAPTER_1_DIR]   (names the server was given with --lora)"""
 import json, sys, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -67,4 +70,19 @@ check("/generate takes lora_path", status == 200 and native["text"] != native_ba
       f"{native.get('text')!r} vs {native_base.get('text')!r}")
 status, error = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "lora_path": "nope"})
 check("an unknown adapter is an error", status == 400, error.get("error", {}).get("message", ""))
+
+if len(sys.argv) > 4:
+    status, reply = post("/unload_lora_adapter", {"lora_name": first})
+    check("unloading an adapter", status == 200, reply.get("message", ""))
+    status, error = post("/v1/chat/completions", {"lora_path": first, "messages": [{"role": "user", "content": "hi"}]})
+    check("an unloaded adapter is an error", status != 200, error.get("error", {}).get("message", ""))
+    chat("base-model", prompts[0])  # a step, after which the adapter's memory is freed
+    with ThreadPoolExecutor(8) as pool:
+        after = list(pool.map(lambda job: chat(*job)[0], [(m, p) for p in prompts for m in ("base-model", second)]))
+    want = [alone[(m, p)] for p in prompts for m in ("base-model", second)]
+    check("the others give the same replies after it's freed", after == want, f"{sum(a == b for a, b in zip(after, want))}/{len(want)}")
+    status, reply = post("/load_lora_adapter", {"lora_name": first + "-again", "lora_path": sys.argv[4]})
+    check("loading it again under another name", status == 200, reply.get("message", ""))
+    again = [chat(first + "-again", p)[0] for p in prompts]
+    check("it gives the replies it gave before", again == [alone[(first, p)] for p in prompts])
 sys.exit(1 if failures else 0)

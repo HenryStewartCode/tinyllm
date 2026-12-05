@@ -2084,7 +2084,10 @@ async fn unload_lora_adapter(State(app): State<Arc<App>>, body: Bytes) -> Respon
         .write()
         .expect("not poisoned")
         .remove(&request.lora_name);
-    match removed {
+    if let Some(number) = removed {
+        app.server.engine.remove_adapter(number);
+    }
+    match removed.is_some() {
         true => adapter_reply(true, format!("unloaded the adapter {}", request.lora_name)),
         false => adapter_reply(
             false,

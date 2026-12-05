@@ -331,7 +331,7 @@ extern "C" __global__ void embed_bf16(const __nv_bfloat16 *embeddings, const int
     if (token < 0)
         return;
     float *to = x + (size_t)blockIdx.x * dim;
-    for (int i = threadIdx.x; i < dim; i += WARP)
+    for (int i = threadIdx.x; i < dim; i += blockDim.x)
         to[i] = __bfloat162float(embeddings[tile_index(token, i, chunks)]) * scale;
 }
 
@@ -1939,6 +1939,138 @@ extern "C" __global__ void top_candidates(const float *logits, int vocab, const 
             }
         }
     });
+}
+
+// top_candidates spread over CANDIDATE_BLOCKS blocks a row, in three kernels, for steps with few
+// rows: one block reading a row of 152,000 scores three times took 46 microseconds of a 2.7 ms
+// token on Qwen3-0.6B. The best score is the largest of the blocks' (a maximum is the same
+// whatever the order), and the counts are whole numbers added up, so the cutoff, and the tokens
+// that make it, are exactly top_candidates'. Each block takes a slice of the row, CANDIDATE_THREADS
+// threads; `best` holds a float per block, `within` GAP_LEVELS counts per block.
+#define CANDIDATE_BLOCKS 32
+#define CANDIDATE_THREADS 256
+
+__device__ __forceinline__ void candidate_slice(int vocab, int &from, int &to) {
+    const int size = (vocab + CANDIDATE_BLOCKS - 1) / CANDIDATE_BLOCKS;
+    from = blockIdx.y * size;
+    to = min(vocab, from + size);
+}
+
+// The largest of a block's values (CANDIDATE_THREADS threads), for every thread.
+__device__ __forceinline__ float block_max(float value) {
+    __shared__ float of_warp[CANDIDATE_THREADS / WARP];
+    const int warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    value = warp_max(value);
+    if (lane == 0)
+        of_warp[warp] = value;
+    __syncthreads();
+    value = lane < CANDIDATE_THREADS / WARP ? of_warp[lane] : -FLT_MAX;
+    return warp_max(value);
+}
+
+// The row's best score, from the blocks' bests.
+__device__ __forceinline__ float row_best(const float *best) {
+    const int lane = threadIdx.x % WARP;
+    const float *of_row = best + (size_t)blockIdx.x * CANDIDATE_BLOCKS;
+    float value = -FLT_MAX;
+    for (int b = lane; b < CANDIDATE_BLOCKS; b += WARP)
+        value = fmaxf(value, of_row[b]);
+    return warp_max(value);
+}
+
+extern "C" __global__ void candidates_best(const float *logits, int vocab, const float *gaps,
+                                           unsigned *results, float *best) {
+    const int row = blockIdx.x;
+    if (gaps[row] < 0.0f)
+        return;
+    const float *scores = logits + (size_t)row * vocab;
+    int from, to;
+    candidate_slice(vocab, from, to);
+    float value = -FLT_MAX;
+    for (int i = from + threadIdx.x; i < to; i += CANDIDATE_THREADS)
+        value = fmaxf(value, scores[i]);
+    value = block_max(value);
+    if (threadIdx.x == 0) {
+        best[(size_t)row * CANDIDATE_BLOCKS + blockIdx.y] = value;
+        if (blockIdx.y == 0)
+            results[(size_t)row * 2] = 0;
+    }
+}
+
+extern "C" __global__ void candidates_count(const float *logits, int vocab, const float *gaps,
+                                            const int *limits, const float *best, int *within) {
+    __shared__ int of_warp[GAP_LEVELS][CANDIDATE_THREADS / WARP];
+    const int row = blockIdx.x, warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    if (gaps[row] < 0.0f || limits[row] <= 0)
+        return;
+    const float top = row_best(best);
+    const float *scores = logits + (size_t)row * vocab;
+    int from, to;
+    candidate_slice(vocab, from, to);
+    int counts[GAP_LEVELS];
+    for (int j = 0; j < GAP_LEVELS; j++)
+        counts[j] = 0;
+    for (int i = from + threadIdx.x; i < to; i += CANDIDATE_THREADS) {
+        const float score = scores[i];
+        float level = 0.5f;
+        for (int j = 0; j < GAP_LEVELS; j++) {
+            counts[j] += score >= top - level ? 1 : 0;
+            level *= 2.0f;
+        }
+    }
+    for (int j = 0; j < GAP_LEVELS; j++) {
+        const int total = warp_sum_int(counts[j]);
+        if (lane == 0)
+            of_warp[j][warp] = total;
+    }
+    __syncthreads();
+    if (threadIdx.x < GAP_LEVELS) {
+        int total = 0;
+        for (int w = 0; w < CANDIDATE_THREADS / WARP; w++)
+            total += of_warp[threadIdx.x][w];
+        within[((size_t)row * CANDIDATE_BLOCKS + blockIdx.y) * GAP_LEVELS + threadIdx.x] = total;
+    }
+}
+
+extern "C" __global__ void candidates_pick(const float *logits, int vocab, const float *gaps,
+                                           const int *limits, const float *best,
+                                           const int *within, unsigned *results, float *values,
+                                           unsigned *ids, int capacity) {
+    const int row = blockIdx.x, lane = threadIdx.x % WARP;
+    const float gap = gaps[row];
+    if (gap < 0.0f)
+        return;
+    const float top = row_best(best);
+    float cutoff = top - gap;
+    if (limits[row] > 0) {
+        float level = 0.5f;
+        for (int j = 0; j < GAP_LEVELS; j++) {
+            int count = 0;
+            for (int b = lane; b < CANDIDATE_BLOCKS; b += WARP)
+                count += within[((size_t)row * CANDIDATE_BLOCKS + b) * GAP_LEVELS + j];
+            if (warp_sum_int(count) >= limits[row]) {
+                cutoff = fmaxf(cutoff, top - level);
+                break;
+            }
+            level *= 2.0f;
+        }
+    }
+    const float *scores = logits + (size_t)row * vocab;
+    unsigned *count = results + (size_t)row * 2;
+    float *value_slots = values + (size_t)row * capacity;
+    unsigned *id_slots = ids + (size_t)row * capacity;
+    int from, to;
+    candidate_slice(vocab, from, to);
+    for (int i = from + threadIdx.x; i < to; i += CANDIDATE_THREADS) {
+        const float score = scores[i];
+        if (score >= cutoff) {
+            const unsigned at = atomicAdd(count, 1u);
+            if (at < (unsigned)capacity) {
+                value_slots[at] = score;
+                id_slots[at] = i;
+            }
+        }
+    }
 }
 
 // The MurmurHash3 finalizer: a bijection on 32 bits in which every input bit affects every output

@@ -394,6 +394,8 @@ enum Command {
         adapter: Box<crate::lora::LoraAdapter>,
         done: mpsc::Sender<Result<(), String>>,
     },
+    /// Free LoRA adapter `number` once no request is using it, and take no new ones for it.
+    RemoveAdapter(u16),
 }
 
 /// A connection to a running engine. Dropping every handle shuts the engine down.
@@ -435,6 +437,12 @@ impl EngineHandle {
             .map_err(|_| "the engine has stopped".to_string())?;
         wait.recv()
             .map_err(|_| "the engine has stopped".to_string())?
+    }
+
+    /// Have the backend free LoRA adapter `number` once the requests using it have finished.
+    /// Requests that ask for it from now on fail.
+    pub fn remove_adapter(&self, number: u16) {
+        let _ = self.commands.send(Command::RemoveAdapter(number));
     }
 
     pub fn stats(&self) -> &Stats {
@@ -706,6 +714,10 @@ struct Engine {
     /// Oldest first.
     active: Vec<Sequence>,
     new_pages: Vec<u32>,
+    /// LoRA adapters unloaded: those still to be freed once no request uses them, and all of
+    /// them, which new requests can't ask for.
+    retiring: Vec<u16>,
+    removed: Vec<u16>,
 }
 
 impl Engine {
@@ -728,6 +740,8 @@ impl Engine {
             waiting: VecDeque::new(),
             active: Vec::new(),
             new_pages: Vec::new(),
+            retiring: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
@@ -747,6 +761,7 @@ impl Engine {
             while let Ok(command) = commands.try_recv() {
                 self.handle(command);
             }
+            self.free_adapters();
             // A bug shouldn't take the whole server down with it.
             let step = panic::catch_unwind(AssertUnwindSafe(|| self.step()));
             if step.is_err() {
@@ -775,6 +790,29 @@ impl Engine {
                 let added = self.backend.add_adapter(&adapter);
                 let _ = done.send(added.map_err(|err| format!("{err:#}")));
             }
+            Command::RemoveAdapter(number) => {
+                if !self.removed.contains(&number) {
+                    self.removed.push(number);
+                    self.retiring.push(number);
+                }
+            }
+        }
+    }
+
+    /// Free the unloaded adapters that no request is using any more.
+    fn free_adapters(&mut self) {
+        let (active, waiting) = (&self.active, &self.waiting);
+        let in_use = |number: u16| {
+            (active.iter().chain(waiting.iter())).any(|seq| seq.params.adapter == number)
+        };
+        let free: Vec<u16> = (self.retiring.iter().copied())
+            .filter(|&n| !in_use(n))
+            .collect();
+        for number in free {
+            self.retiring.retain(|&n| n != number);
+            if let Err(err) = self.backend.remove_adapter(number) {
+                eprintln!("couldn't free LoRA adapter {number}: {err:#}");
+            }
         }
     }
 
@@ -790,6 +828,10 @@ impl Engine {
             let _ = events.send(Event::Error(format!(
                 "the prompt is {prompt_len} tokens but the context limit is {limit}"
             )));
+            return;
+        }
+        if self.removed.contains(&params.adapter) {
+            let _ = events.send(Event::Error("that LoRA adapter was unloaded".to_string()));
             return;
         }
         // An image's tokens are stand-ins, outside the vocabulary.
@@ -1405,9 +1447,17 @@ impl Engine {
             .draft_tokens
             .min(speculative.max_draft_rows / decoding.max(1));
         if self.eagle() {
-            // Branches while there's room: each takes up to a row per guess and one more.
+            // Branches while there's room: each takes up to a row per guess and one more. Only
+            // for a sequence decoding alone: a branch's rows are worked out again from where its
+            // page starts, and with two to eight requests at once that cost more than branches
+            // gained (Qwen3-4B on an RTX PRO 4000, greedy: 3 ahead with 6 runs against 4 ahead
+            // with one, 177 against 200 tok/s at 2 requests, 340 against 388 at 5; alone, 115
+            // against 108).
             let room = speculative.max_draft_rows / decoding.max(1) / (per_sequence + 1).max(1);
-            let branches = speculative.branches.min(room.saturating_sub(1));
+            let branches = match decoding <= 1 {
+                true => speculative.branches.min(room.saturating_sub(1)),
+                false => 0,
+            };
             return self.propose_with_eagle(per_sequence * (decoding > 0) as usize, branches);
         }
         if decoding == 0 || per_sequence == 0 {

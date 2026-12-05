@@ -128,8 +128,129 @@ fn flash_chunk() -> usize {
 /// Rows of partial states the attention kernel has room for; a step that needs more is split
 /// into several launches.
 const FLASH_SCRATCH_ROWS: usize = 8192;
+/// Threads a row for `rope_store_bf16` in a step of `batch` rows: what each thread does doesn't
+/// depend on how many there are (a head's norm is one warp's), so this changes speed only. With
+/// 1,024 rather than 256, one request on Qwen3-0.6B decoded 3% faster (RTX PRO 4000); prompts
+/// keep 256, which looked a little faster for them. `TINYLLM_ROPE_THREADS` to try others.
+fn rope_threads(batch: usize) -> usize {
+    match batch <= 16 {
+        true => rope_threads_small(),
+        false => ROW_THREADS,
+    }
+}
+
+fn rope_threads_small() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("TINYLLM_ROPE_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024)
+    })
+}
+
+/// Blocks a row of `candidates_*` (as in `kernels.cu`), and the counts each block keeps.
+const CANDIDATE_BLOCKS: usize = 32;
+const CANDIDATE_THREADS: usize = 256;
+const GAP_LEVELS: usize = 7;
+
+/// Queue finding each row's candidates (see `top_candidates` in `kernels.cu`): with `settings`
+/// the rows' gaps and limits, into `out`, the counts (two entries a row), values and ids
+/// (`capacity` a row). Steps with fewer rows than the GPU has multiprocessors spread each row over
+/// `CANDIDATE_BLOCKS` blocks (in `scratch`), which finds exactly the same tokens.
+#[allow(clippy::too_many_arguments)]
+fn top_candidates(
+    gpu: &Gpu,
+    kernels: &Kernels,
+    rows: usize,
+    logits: Pointer,
+    vocab: usize,
+    [gaps, limits]: [Pointer; 2],
+    [results, values, ids]: [Pointer; 3],
+    capacity: usize,
+    scratch: Pointer,
+) -> Result<()> {
+    if rows >= gpu.multiprocessors() || std::env::var_os("TINYLLM_ONE_BLOCK_CANDIDATES").is_some() {
+        return gpu.launch_blocks(
+            kernels.top_candidates,
+            [rows, 1],
+            SCAN_THREADS,
+            &[
+                Arg::Ptr(logits),
+                Arg::Int(vocab),
+                Arg::Ptr(gaps),
+                Arg::Ptr(limits),
+                Arg::Ptr(results),
+                Arg::Ptr(values),
+                Arg::Ptr(ids),
+                Arg::Int(capacity),
+            ],
+        );
+    }
+    let best = scratch;
+    let within = scratch.offset(rows * CANDIDATE_BLOCKS);
+    let grid = [rows, CANDIDATE_BLOCKS];
+    gpu.launch_blocks(
+        kernels.candidates_best,
+        grid,
+        CANDIDATE_THREADS,
+        &[
+            Arg::Ptr(logits),
+            Arg::Int(vocab),
+            Arg::Ptr(gaps),
+            Arg::Ptr(results),
+            Arg::Ptr(best),
+        ],
+    )?;
+    gpu.launch_blocks(
+        kernels.candidates_count,
+        grid,
+        CANDIDATE_THREADS,
+        &[
+            Arg::Ptr(logits),
+            Arg::Int(vocab),
+            Arg::Ptr(gaps),
+            Arg::Ptr(limits),
+            Arg::Ptr(best),
+            Arg::Ptr(within),
+        ],
+    )?;
+    gpu.launch_blocks(
+        kernels.candidates_pick,
+        grid,
+        CANDIDATE_THREADS,
+        &[
+            Arg::Ptr(logits),
+            Arg::Int(vocab),
+            Arg::Ptr(gaps),
+            Arg::Ptr(limits),
+            Arg::Ptr(best),
+            Arg::Ptr(within),
+            Arg::Ptr(results),
+            Arg::Ptr(values),
+            Arg::Ptr(ids),
+            Arg::Int(capacity),
+        ],
+    )
+}
+
 /// Blocks per multiprocessor of the attention kernel, which loop over the plan's work.
 const FLASH_BLOCKS_PER_SM: usize = 4;
+
+/// Blocks (for each KV head) to launch the attention kernel with, for a step of `batch` rows whose
+/// plan has `work` items. The blocks loop over the plan's work, so how many there are changes
+/// nothing in the results. No more than a step of this many rows can use (a row of 32,000 tokens
+/// has 32 chunks; with more, blocks take several): for one row, the thousands of idle blocks of
+/// the full grid took longer to start than the attention itself. Up to 8 rows, no more than the
+/// plan's work either, rounded up to a power of two, since recorded steps are kept for each
+/// count (see `try_forward`): idle blocks still cost a microsecond or two a layer.
+fn flash_blocks(multiprocessors: usize, batch: usize, work: usize) -> usize {
+    let full = (FLASH_BLOCKS_PER_SM * multiprocessors).min(32 * batch);
+    match batch <= 8 && std::env::var_os("TINYLLM_FLASH_FULL_GRID").is_none() {
+        true => full.min(work.max(1).next_power_of_two()),
+        false => full,
+    }
+}
 /// Rows and output columns per block of `tinyllm_linear` (its `BM` and `BN`); its K tiles are 32
 /// wide. Tile-layout inputs are padded to a whole number of `LINEAR_ROWS` rows, which it reads.
 const LINEAR_ROWS: usize = 128;
@@ -452,6 +573,10 @@ struct Kernels {
     /// One for each entry of `TILE_CHUNK_COUNTS`.
     attention_bf16: Vec<Kernel>,
     top_candidates: Kernel,
+    /// top_candidates in three kernels, `CANDIDATE_BLOCKS` blocks a row.
+    candidates_best: Kernel,
+    candidates_count: Kernel,
+    candidates_pick: Kernel,
     draw_tokens: Kernel,
     moe_route: Kernel,
     moe_sort: Kernel,
@@ -593,6 +718,9 @@ impl Kernels {
                 .map(|chunks| gpu.kernel(module, &format!("attention_bf16_{chunks}")))
                 .collect::<Result<_>>()?,
             top_candidates: gpu.kernel(module, "top_candidates")?,
+            candidates_best: gpu.kernel(module, "candidates_best")?,
+            candidates_count: gpu.kernel(module, "candidates_count")?,
+            candidates_pick: gpu.kernel(module, "candidates_pick")?,
             draw_tokens: gpu.kernel(module, "draw_tokens")?,
         })
     }
@@ -711,13 +839,15 @@ pub struct CudaBackend {
     step: StepData,
     /// The kernels of a forward pass, recorded once per batch size, then replayed. That saves
     /// a little GPU time per kernel, which only matters when the batch is small.
-    /// Keyed by the batch size, whether any row uses an adapter, and (for an EAGLE head)
-    /// whether its hidden states are its model's features.
-    graphs: HashMap<(usize, bool, bool), Graph>,
+    /// Keyed by the batch size, whether any row uses an adapter, (for an EAGLE head) whether
+    /// its hidden states are its model's features, and the attention kernel's blocks.
+    graphs: HashMap<(usize, bool, bool, usize), Graph>,
 
     /// Two entries per row that wants logits: how many candidates it has, and the token drawn.
     results_device: Pointer,
     candidate_values_device: Pointer,
+    /// For `candidates_*`: each row's blocks' best scores, then their counts.
+    candidate_scratch: Pointer,
     candidate_ids_device: Pointer,
     results: Vec<u32>,
     candidate_values: Vec<f32>,
@@ -735,6 +865,10 @@ pub struct CudaBackend {
     gpu_name: String,
     /// LoRA adapters' corrections as given, for each layer and module, the first being adapter 1.
     adapters: Vec<Vec<[Option<LoraPair>; 7]>>,
+    /// The number rows ask for each of `adapters` by (freed ones are taken out of both), and how
+    /// many adapters have been added in all.
+    adapter_numbers: Vec<u16>,
+    adapters_added: u16,
     /// The same on the GPU, for each layer and each of `LORA_TARGETS`.
     lora: Vec<[LoraTarget; 4]>,
     /// Working space for `A x`, `[rows, largest rank]`.
@@ -1343,6 +1477,8 @@ impl CudaBackend {
         let results_device = gpu.alloc(options.max_batch * 2)?;
         let candidate_values_device = gpu.alloc(options.max_batch * MAX_CANDIDATES)?;
         let candidate_ids_device = gpu.alloc(options.max_batch * MAX_CANDIDATES)?;
+        let candidate_scratch =
+            gpu.alloc(options.max_batch * CANDIDATE_BLOCKS * (1 + GAP_LEVELS))?;
         let rope_half = config.rope_dim() / 2;
         let rope_slots = 2 * options.max_batch * rope_half * architecture.rope_tables.len();
         let step_slots = 15 * options.max_batch + rope_slots + 16;
@@ -1550,6 +1686,7 @@ impl CudaBackend {
                 graphs: HashMap::new(),
                 results_device,
                 candidate_values_device,
+                candidate_scratch,
                 candidate_ids_device,
                 results: Vec::new(),
                 candidate_values: Vec::new(),
@@ -1562,6 +1699,8 @@ impl CudaBackend {
                 hidden: Vec::new(),
                 gpu_name,
                 adapters: Vec::new(),
+                adapter_numbers: Vec::new(),
+                adapters_added: 0,
                 lora: Vec::new(),
                 lora_hidden: Pointer::NULL,
                 vision,
@@ -1670,12 +1809,14 @@ impl CudaBackend {
             ),
         ];
         match self.precision {
-            // 256 threads a row: with one warp this was 15 of a layer's 90 microseconds for
+            // Many threads a row: with one warp this was 15 of a layer's 90 microseconds for
             // one request on Qwen3-0.6B.
-            Precision::Bf16 => {
-                self.gpu
-                    .launch_blocks(self.kernels.rope_store_bf16, [batch, 1], ROW_THREADS, &args)
-            }
+            Precision::Bf16 => self.gpu.launch_blocks(
+                self.kernels.rope_store_bf16,
+                [batch, 1],
+                rope_threads(batch),
+                &args,
+            ),
             Precision::F32 => self
                 .gpu
                 .launch(self.kernels.rope_store, [batch, 1], &args[..10]),
@@ -2704,9 +2845,15 @@ impl CudaBackend {
             let qo_tile_indices = put(&plan.qo_tile_indices, room);
             let kv_tile_indices = put(&plan.kv_tile_indices, room);
             let kv_indices = put(&plan.table.kv_indices, room);
+            let blocks = flash_blocks(
+                self.gpu.multiprocessors(),
+                rows.len(),
+                plan.request_indices.len(),
+            );
             regions.push((
                 plan.first_row,
                 n,
+                blocks,
                 [
                     num_ctas,
                     qo_indptr,
@@ -2732,11 +2879,12 @@ impl CudaBackend {
         let base = flash.plan.data;
         flash.launches = regions
             .into_iter()
-            .map(|(first_row, rows, at)| {
+            .map(|(first_row, rows, blocks, at)| {
                 let p = |i: usize| base.offset(at[i]);
                 FlashLaunch {
                     first_row,
                     rows,
+                    blocks,
                     num_ctas: p(0),
                     qo_indptr: p(1),
                     kv_indptr: p(2),
@@ -2775,14 +2923,10 @@ impl CudaBackend {
                 ],
             )?;
         }
-        // No more blocks than a step of this many rows can use (a row of 65,000 tokens has 32
-        // chunks; with more, blocks take several): for one row, the thousands of idle blocks
-        // of the full grid took longer to start than the attention itself.
-        let blocks = (FLASH_BLOCKS_PER_SM * self.gpu.multiprocessors()).min(32 * batch);
         for launch in &flash.launches {
             self.gpu.launch_full(
                 flash.kernel,
-                [blocks, self.n_kv_heads, 1],
+                [launch.blocks, self.n_kv_heads, 1],
                 flash.block,
                 0,
                 &[
@@ -2993,12 +3137,10 @@ impl CudaBackend {
                     .push(*row.slots.last().expect("a row needs a KV slot"));
                 step.row_offset.push(offset);
                 step.row_len.push(row.slots.len() as u32);
-                assert!(
-                    (row.adapter as usize) <= self.adapters.len(),
-                    "there's no adapter {}",
-                    row.adapter
-                );
-                step.adapters.push(row.adapter as u32);
+                step.adapters.push(crate::lora::adapter_slot(
+                    &self.adapter_numbers,
+                    row.adapter,
+                ));
                 step.scratch_offset.push(scratch_total as u32);
                 scratch_total += row.slots.len() * self.n_heads;
                 if row.want_logits {
@@ -3120,9 +3262,12 @@ impl CudaBackend {
             Arg::Float(self.embedding_scale),
         ];
         match self.precision {
-            Precision::Bf16 => self
-                .gpu
-                .launch(self.kernels.embed_bf16, [batch, 1], &embed_args)?,
+            Precision::Bf16 => self.gpu.launch_blocks(
+                self.kernels.embed_bf16,
+                [batch, 1],
+                ROW_THREADS,
+                &embed_args,
+            )?,
             Precision::F32 => self.gpu.launch(
                 self.kernels.embed,
                 [batch, 1],
@@ -3310,6 +3455,10 @@ impl CudaBackend {
                 batch,
                 step.any_adapter,
                 self.eagle.as_ref().is_some_and(|e| e.width == 3 * self.dim),
+                self.flash
+                    .as_ref()
+                    .and_then(|f| f.launches.first())
+                    .map_or(0, |l| l.blocks),
             );
             if !self.graphs.contains_key(&key) {
                 let graph = self.record_graph(batch, &step)?;
@@ -3385,20 +3534,20 @@ impl CudaBackend {
                 )?;
             }
             if any_candidates {
-                self.gpu.launch_blocks(
-                    self.kernels.top_candidates,
-                    [n_logits, 1],
-                    SCAN_THREADS,
-                    &[
-                        Arg::Ptr(self.logits_device),
-                        Arg::Int(self.vocab_size),
-                        Arg::Ptr(step.gaps),
-                        Arg::Ptr(step.limits),
-                        Arg::Ptr(self.results_device),
-                        Arg::Ptr(self.candidate_values_device),
-                        Arg::Ptr(self.candidate_ids_device),
-                        Arg::Int(MAX_CANDIDATES),
+                top_candidates(
+                    &self.gpu,
+                    &self.kernels,
+                    n_logits,
+                    self.logits_device,
+                    self.vocab_size,
+                    [step.gaps, step.limits],
+                    [
+                        self.results_device,
+                        self.candidate_values_device,
+                        self.candidate_ids_device,
                     ],
+                    MAX_CANDIDATES,
+                    self.candidate_scratch,
                 )?;
             }
             if any_draws {
@@ -3503,6 +3652,8 @@ struct Flash {
 struct FlashLaunch {
     first_row: usize,
     rows: usize,
+    /// Blocks to launch (see `flash_blocks`).
+    blocks: usize,
     num_ctas: Pointer,
     qo_indptr: Pointer,
     kv_indptr: Pointer,
@@ -5023,6 +5174,17 @@ impl Backend for CudaBackend {
             );
         }
         self.adapters.push(adapter.layers.clone());
+        self.adapters_added += 1;
+        self.adapter_numbers.push(self.adapters_added);
+        self.upload_adapters()
+    }
+
+    fn remove_adapter(&mut self, number: u16) -> Result<()> {
+        let Some(index) = self.adapter_numbers.iter().position(|&n| n == number) else {
+            return Ok(());
+        };
+        self.adapters.remove(index);
+        self.adapter_numbers.remove(index);
         self.upload_adapters()
     }
 }
@@ -5153,6 +5315,39 @@ mod tests {
         gpu.read(values_device, &mut values).unwrap();
         gpu.read(ids_device, &mut ids).unwrap();
         gpu.wait().unwrap();
+
+        // Spread over several blocks a row, the same tokens.
+        let scratch = gpu
+            .alloc(rows * CANDIDATE_BLOCKS * (1 + GAP_LEVELS))
+            .unwrap();
+        gpu.zero(results_device, rows * 2).unwrap();
+        top_candidates(
+            &gpu,
+            &kernels,
+            rows,
+            logits,
+            vocab,
+            [gaps, limits],
+            [results_device, values_device, ids_device],
+            capacity,
+            scratch,
+        )
+        .unwrap();
+        let mut split_results = vec![0u32; rows * 2];
+        let mut split_ids = vec![0u32; rows * capacity];
+        gpu.read(results_device, &mut split_results).unwrap();
+        gpu.read(ids_device, &mut split_ids).unwrap();
+        gpu.wait().unwrap();
+        for index in 0..rows {
+            let count = results[index * 2] as usize;
+            assert_eq!(split_results[index * 2] as usize, count);
+            let sorted = |ids: &[u32]| {
+                let mut ids = ids[index * capacity..][..count].to_vec();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(sorted(&split_ids), sorted(&ids));
+        }
 
         for (index, &(gap, limit)) in settings.iter().enumerate() {
             let count = results[index * 2] as usize;

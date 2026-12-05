@@ -50,6 +50,11 @@ pub trait Backend: Send {
         bail!("{} can't run LoRA adapters yet", self.describe())
     }
 
+    /// Free LoRA adapter `number` (no row will ask for it again). Numbers stay as they were.
+    fn remove_adapter(&mut self, _number: u16) -> Result<()> {
+        Ok(())
+    }
+
     /// From now on, keep each row's residual stream after each of `layers` in every `forward`,
     /// for [`Backend::features`]: the hidden states an EAGLE head guesses from.
     fn capture_layers(&mut self, _layers: &[usize]) -> Result<()> {
@@ -155,6 +160,11 @@ impl Backend for CpuBackend {
 
     fn add_adapter(&mut self, adapter: &LoraAdapter) -> Result<()> {
         self.model.add_adapter(adapter)
+    }
+
+    fn remove_adapter(&mut self, number: u16) -> Result<()> {
+        self.model.remove_adapter(number);
+        Ok(())
     }
 
     fn capture_layers(&mut self, layers: &[usize]) -> Result<()> {

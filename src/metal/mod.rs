@@ -971,6 +971,10 @@ pub struct MetalBackend {
     gpu_name: String,
     /// LoRA adapters' corrections as given, for each layer and module, the first being adapter 1.
     adapters: Vec<Vec<[Option<LoraPair>; 7]>>,
+    /// The number rows ask for each of `adapters` by (freed ones are taken out of both), and how
+    /// many adapters have been added in all.
+    adapter_numbers: Vec<u16>,
+    adapters_added: u16,
     /// The same on the GPU, for each layer and each of `LORA_TARGETS`.
     lora: Vec<[Option<LoraTarget>; 4]>,
     /// Working space for `A x`, `[rows, largest rank]`.
@@ -1363,6 +1367,8 @@ impl MetalBackend {
                 pool: Pool::new(options.host_threads),
                 gpu_name,
                 adapters: Vec::new(),
+                adapter_numbers: Vec::new(),
+                adapters_added: 0,
                 lora: Vec::new(),
                 lora_rank: 0,
                 eagle,
@@ -1444,12 +1450,7 @@ impl MetalBackend {
                         row.token
                     }
                 };
-                assert!(
-                    (row.adapter as usize) <= self.adapters.len(),
-                    "there's no adapter {}",
-                    row.adapter
-                );
-                adapters[index] = row.adapter as u32;
+                adapters[index] = crate::lora::adapter_slot(&self.adapter_numbers, row.adapter);
                 step.any_adapter |= row.adapter != 0;
                 write_slots[index] = *row.slots.last().expect("a row needs a KV slot");
                 row_offset[index] = offset as u32;
@@ -2673,6 +2674,17 @@ impl Backend for MetalBackend {
             );
         }
         self.adapters.push(adapter.layers.clone());
+        self.adapters_added += 1;
+        self.adapter_numbers.push(self.adapters_added);
+        self.upload_adapters()
+    }
+
+    fn remove_adapter(&mut self, number: u16) -> Result<()> {
+        let Some(index) = self.adapter_numbers.iter().position(|&n| n == number) else {
+            return Ok(());
+        };
+        self.adapters.remove(index);
+        self.adapter_numbers.remove(index);
         self.upload_adapters()
     }
 }

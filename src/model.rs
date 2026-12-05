@@ -584,8 +584,8 @@ pub struct Model {
     rope_dim: usize,
     hidden_dim: usize,
     vocab_size: usize,
-    /// LoRA adapters, which rows ask for by number: the first is 1.
-    adapters: Vec<Adapter>,
+    /// LoRA adapters, which rows ask for by number: the first is 1. Freed ones leave `None`.
+    adapters: Vec<Option<Adapter>>,
     /// What an EAGLE-3 draft head has that a model doesn't, if this is one.
     eagle: Option<EagleHead>,
     /// A vision-language model's image encoder.
@@ -1153,8 +1153,15 @@ impl Model {
                 })
             })
             .collect();
-        self.adapters.push(Adapter { layers });
+        self.adapters.push(Some(Adapter { layers }));
         Ok(())
+    }
+
+    /// Free LoRA adapter `number`, which no row will ask for again.
+    pub fn remove_adapter(&mut self, number: u16) {
+        if let Some(adapter) = self.adapters.get_mut(number as usize - 1) {
+            *adapter = None;
+        }
     }
 
     /// Add each adapter's correction for `module` of `layer` to the rows of `out` that use it:
@@ -1173,6 +1180,7 @@ impl Model {
     ) {
         let (in_dim, out_dim) = module.shape(&self.config);
         for (index, adapter) in self.adapters.iter().enumerate() {
+            let Some(adapter) = adapter else { continue };
             let Some((a, b)) = &adapter.layers[layer][module as usize] else {
                 continue;
             };

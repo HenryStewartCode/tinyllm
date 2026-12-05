@@ -567,6 +567,35 @@ The same requests on a B200: tinyllm 149 tok/s without guessing, 195 with 3 ahea
 with 4 ahead and 4 runs (replies identical to plain decoding); SGLang 657 tok/s with 3 steps and
 topk 1, and 492–494 with trees. There, the gap is in tinyllm's kernels rather than its guessing.
 
+On an RTX PRO 4000 Blackwell, against SGLang 1.0.0 with the same head, the same 5 greedy requests
+one at a time and all 5 at once, after a warm-up run (tok/s; tinyllm's replies were identical to
+plain decoding in every run):
+
+| | tinyllm, 1 | SGLang, 1 | tinyllm, 5 | SGLang, 5 |
+|---|---|---|---|---|
+| no guessing | 68.3 | 69.6 | 318 | 330 |
+| one run (tinyllm 4 ahead; SGLang 4 steps, topk 1, 5 tokens) | 108.3 | 102.0 | 388 | 398 |
+| tinyllm 3 ahead (one run); SGLang 3 steps, topk 1, 4 tokens | | 103.5 | 409 | 387 |
+| tinyllm 4 ahead, 4 runs; SGLang 4 steps, topk 4, 8 tokens | 111.4 | 116.2 | 336 | 471 |
+| tinyllm 3 ahead, 6 runs; SGLang 5 steps, topk 8, 16 tokens | 115.0 | 116.6 | 340 | 397 |
+
+So alone, tinyllm's guessing is level with SGLang's, chains and trees alike. With several
+requests SGLang's trees pull ahead (471 tok/s at 5, 1.15x tinyllm's best): it checks a tree of 8
+tokens per request once each, the head's most likely, where tinyllm checks whole runs and works
+a branch's rows out again from the page where it splits off, so with several requests at once its
+branches cost more than they gain. tinyllm therefore now branches only for a request generating
+alone, and keeps to one run otherwise (the 409 above, with 3 ahead and 6 runs asked for; before
+that change, 340 at 5 requests, and at 2 to 4 requests 177, 216 and 247 tok/s against 200, 256
+and 289 with one run of 4). Closing the rest needs attention that reads a tree's guesses with a
+mask, so a branch can use the main run's keys and values before its split in place.
+
+On all 20 requests (sampled too), tinyllm without guessing / with: 68.6 / 99.4 tok/s one at a time
+and 433 / 514 eight at a time with 4 ahead in one run, 68.6 / 111.5 and 433 / 592 with 3 ahead and
+6 runs (one run with several requests). SGLang's EAGLE crashed on the sampled requests on this
+machine: it compiles its speculative sampling kernel on first use, and the CUDA 12.8 toolkit there
+can't compile the FlashInfer headers SGLang 1.0.0 ships (`cuda::maximum`); pointed at the CUDA 13
+compiler from pip it failed on a header mismatch instead.
+
 ### LoRA adapters
 
 `--lora NAME=PATH` (repeat it for more) loads a LoRA adapter in the PEFT format that Hugging Face
@@ -574,7 +603,7 @@ shares them in (`adapter_config.json` and `adapter_model.safetensors`). A reques
 naming it as its `model`, as with vLLM, or in `lora_path`, as with SGLang (`/generate` takes
 `lora_path` too); requests that don't use the model as it is. `/v1/models` lists the adapters.
 `POST /load_lora_adapter` adds one while the server runs, and `/unload_lora_adapter` stops offering
-one (its memory isn't given back yet, and requests already using it finish with it).
+one: requests already using it finish with it, and then its memory is given back.
 
 ```bash
 tinyllm -m models/Qwen2.5-0.5B-Instruct --serve --lora sql=adapters/sql chat=adapters/chat
@@ -889,22 +918,30 @@ to 191 tok/s.
 A grouped GEMM for experts written with cute-rs (`kernelgen`'s `tinyllm_moe_linear`) was tried for MoE prompts on the earlier
 H100 and changed nothing (0.86 s against 0.87 s on Qwen3-30B-A3B), so it isn't used.
 
-On an RTX PRO 4000 Blackwell (24 GB, 70 SMs, 145 W), against SGLang 0.5.23 with the same client,
-total tokens per second (128-token replies):
+On an RTX PRO 4000 Blackwell (24 GB, 70 SMs, 145 W), against SGLang 1.0.0 with the same client,
+total tokens per second (128-token replies). SGLang ran with its defaults and again with CUDA
+graphs for decoding up to 256 requests (`--cuda-graph-max-bs-decode 256`); the better of the two
+is shown at each level (it was the default except for Qwen2.5-0.5B at 64 to 256 requests):
 
 | Concurrent requests | Qwen2.5-7B, tinyllm | SGLang | Qwen2.5-0.5B, tinyllm | SGLang |
 |---|---|---|---|---|
-| 1 | 41 | 41 | 425 | 406 |
-| 8 | 308 | 313 | | |
-| 16 | | | 6,035 | 5,415 |
-| 32 | 1,080 | 1,152 | | |
-| 64 | 1,835 | 2,087 | 15,797 | 3,399 |
-| 128 | 2,755 | 3,312 | 20,462 | |
-| 256 | 3,180 | 3,003 | 24,910 | 9,957 |
+| 1 | 41 | 37 | 425 | 195 |
+| 8 | 316 | 281 | | |
+| 16 | | | 5,833 | 2,428 |
+| 32 | 1,058 | 1,003 | | |
+| 64 | 1,864 | 1,726 | 15,664 | 5,107 |
+| 128 | 2,796 | 2,409 | 20,225 | 5,286 |
+| 256 | 3,181 | 2,777 | 24,797 | 5,452 |
+
+So with the same SGLang for both models, tinyllm leads at every level here, by 1.05-1.16x on the 7B
+model and 2.2-4.6x on the 0.5B one. SGLang 1.0.0 is slower on this card than 0.5.23 was in an
+earlier run (7B: 41, 313, 1,152, 2,087, 3,312 and 3,003 tok/s at these levels; 0.5B: 406 at one
+request), for reasons not looked into; against those older figures tinyllm was 1.06-1.2x behind at
+32 to 128 requests on the 7B model, with its own figures then about what they are now.
 
 A 7B model's matrices are large enough that how `tinyllm_linear` is used decides its speed from
 33 requests up, and three changes there took 64, 128 and 256 requests from 1,350, 2,140 and 2,500
-tok/s to the figures above (Qwen2.5-0.5B at 256: from 22,300):
+tok/s to 1,835, 2,755 and 3,180 (Qwen2.5-0.5B at 256: from 22,300 to 24,910):
 
 - **Blocks no taller than the step needs.** A step of 33 to 64 rows ran in 128-row blocks, half
   of each padding.
@@ -919,8 +956,8 @@ This card runs at its power limit under load and slows its clock to stay there, 
 speed is set by the work it does per joule, and timings of short bursts, or with zeros for data,
 come out a quarter too fast. Measured sustained with random data (`harness linear`), PyTorch's
 matmul (cuBLAS) takes 0.88 ms for that last product, so `tinyllm_linear` is still 1.2x behind
-it there, and 1.15-1.35x at 128 rows; that is what is left of the gap to SGLang at 64 and 128
-requests. Wider K steps, more stages, and 256-row or 256-column blocks were no faster.
+it there, and 1.15-1.35x at 128 rows; that was what was left of the gap to SGLang 0.5.23 at 64
+and 128 requests. Wider K steps, more stages, and 256-row or 256-column blocks were no faster.
 
 A later change, for long narrow matrices at 33 to 128 rows (`down_proj` here): **split kernels**
 (`tinyllm_linear_split`, `tinyllm_linear_split_64`). The sums are added up in 8 ranges of the
@@ -932,24 +969,51 @@ so the bits are the same. They are used where the sums written are a small part 
 read (`batch * 128 <= columns`; `TINYLLM_LINEAR_SPLIT=0` turns them off). On a second card of the
 same model, with and without: 1,407 to 1,436 tok/s at 48 requests, 1,792 to 1,826 at 64, 2,157
 to 2,274 at 96 and 2,692 to 2,786 at 128 (that card ran everything about 2% slower than the
-table's). Keeping the running total in the output instead, to free registers on every matrix,
+table's). On the card of the table above, with and without, at 32, 64, 128 and 256 requests:
+Qwen2.5-7B 1,061 against 1,055-1,065, 1,868 against 1,812-1,815, 2,803 against 2,755-2,757,
+3,169 against 3,172-3,236; Qwen3-4B 1,737 against 1,732-1,745, 2,745 against 2,693-2,698, 3,972
+against 3,890-4,015, 4,669 against 4,578-4,663 (two runs without). So they help at 64 requests
+(2-3%) and a little at 128 on the 7B model, and change nothing measurable at 32 or 256, where
+they aren't used (`batch * 128` is more than any matrix's columns past 148 rows on the 7B
+model). Keeping the running total in the output instead, to free registers on every matrix,
 was 2.5x slower: the output is rewritten 8 times.
 
 On the same card, long prompts on Qwen3-0.6B with nothing cached
 ([`scripts/long_prompt.py`](scripts/long_prompt.py)): time to the first token, then the speed of
-the 64 tokens after it, one request at a time.
+the 64 tokens after it, one request at a time, against SGLang 1.0.0:
 
 | Prompt | tinyllm: first token | SGLang: first token | tinyllm: decoding | SGLang: decoding |
 |---|---|---|---|---|
-| 48 tokens | 11 ms | 17 ms | 359 tok/s | 410 tok/s |
-| 790 tokens | 28 ms | 23 ms | 307 tok/s | 378 tok/s |
-| 3,100 tokens | 95 ms | 65 ms | 274 tok/s | 325 tok/s |
-| 12,300 tokens | 0.56 s | 0.38 s | 185 tok/s | 205 tok/s |
-| 23,100 tokens | 1.57 s | 1.00 s | 131 tok/s | 144 tok/s |
+| 48 tokens | 11 ms | 21 ms | 380 tok/s | 410 tok/s |
+| 479 tokens | 20 ms | 23 ms | 344 tok/s | 386 tok/s |
+| 1,864 tokens | 63 ms | 47 ms | 310 tok/s | 353 tok/s |
+| 7,325 tokens | 0.29 s | 0.19 s | 243 tok/s | 256 tok/s |
+| 13,710 tokens | 0.69 s | 0.47 s | 181 tok/s | 194 tok/s |
 
-Timed token by token like this, one stream is 1.1-1.2x behind SGLang here (whole requests, as in
-the table above, come out level because tinyllm starts sooner). Decoding was 314, 268, 210, 172
-and 125 tok/s before three changes:
+Timed token by token like this, one stream is 1.05-1.14x behind SGLang here (whole requests, as in
+the table above, come out ahead because tinyllm starts sooner), and long prompts take it 1.3-1.5x
+longer to start. Decoding was 362, 328, 285, 228 and 177 tok/s (this card, the same lengths) before
+four changes that don't change any result (logits compared bit for bit before and after):
+
+- **Each row of logits searched for its candidates by 32 blocks**, not one (in three kernels:
+  the best score, the counts near it, the tokens that make the cut, which are exactly the ones
+  the single block found, as a test checks): 46 microseconds of each token's 2.7 ms down to 11.
+- **`rope_store_bf16` with 1,024 threads a row** for steps of up to 16 rows (256 before): 6.5
+  microseconds a layer to 3.7.
+- **The attention kernel launched with no more blocks than the step's plan has work for**, up to
+  8 rows, rounded up to a power of two (a recorded step is kept for each count): for one row of a
+  short sequence, 8 blocks rather than 256, of which 248 had nothing to do.
+- **The embeddings looked up by 256 threads a row**, not 32: 11 microseconds a step to 2.
+
+What a profile shows is left between the matmuls, for one row: `rmsnorm_bf16` (2.7 microseconds,
+twice a layer), the attention kernel (4.7), `rope_store_bf16` (3.7), `swiglu_bf16` (1.4) and
+`merge_chunks` (1.1), about 0.45 of 2.6 ms a token. `rmsnorm_bf16` adds its sums in an order set
+by its threads, so fewer or more of them would change results; `merge_chunks` for a row with one
+chunk is only a copy into the matmul's layout, but the attention kernel (cute-rs) would have to
+write that layout itself to save it.
+
+Earlier, decoding was 314, 268, 210, 172 and 125 tok/s on 48 to 23,100-token prompts before three
+changes:
 
 - **Keys and values stored by 256 threads a row**, not one warp: that kernel took 15 of a
   layer's 90 microseconds for one request.
@@ -1057,7 +1121,8 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   `dequantize` gives. Qwen2.5-0.5B written as GGUF with its `GGUFWriter`, as llama.cpp's
   converter lays a file out, in F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1 (what the package
   can quantize to): the rebuilt tokenizer gives the original's tokens, and the logits are the
-  same numbers as from the weights unpacked by the package. No file from llama.cpp's converter
+  same numbers as from the weights unpacked by the package (on the CPU, and again on an NVIDIA
+  GPU, where the two give identical logits in 16 bits too). No file from llama.cpp's converter
   or quantizer has been read, so its K-type files are covered by the block check alone.
 - **bitsandbytes:** `scripts/compare_bnb.py` has `transformers` and `bitsandbytes` quantize and
   save a model as NF4, NF4 with double quantization, FP4 and 8-bit, and compares tinyllm on
@@ -1139,6 +1204,8 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   identical), and the NVIDIA GPU in 16 bits as closely as 16-bit weights usually do. Batching
   changes nothing. Through the server (`scripts/lora_test.py`), requests mixing two adapters and
   none get exactly the replies they get alone, and an adapter never reuses another's cached prompt.
+  After one is unloaded and freed, the other still gives the same replies, and the same files
+  loaded again under a new name give the replies they gave before (CPU, Apple GPU and NVIDIA GPU).
 - **Apple GPU:** the random-weight mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE,
   Granite MoE) match the CPU to within 2e-7, with greedy generations identical and batching
   changing nothing.
@@ -1185,9 +1252,10 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
 
 ## How it compares with SGLang
 
-SGLang is a large project aimed at GPU clusters. The serving design here is the same, and on one
-GPU, with the two models tested, throughput is ahead from 16 concurrent requests up. Single-stream
-speed is level on those models; what's missing is breadth.
+SGLang is a large project aimed at GPU clusters. The serving design here is the same, and on
+workstation GPUs (an RTX PRO 4000 and 4500 against SGLang 1.0.0) throughput is ahead at every
+level tested on Qwen2.5-7B and -0.5B. On large GPUs (H100, B200) SGLang is ahead under load, and
+token by token after long prompts it is ahead everywhere; what's missing otherwise is breadth.
 
 | | SGLang | tinyllm |
 |---|---|---|
@@ -1201,14 +1269,14 @@ speed is level on those models; what's missing is breadth.
 | Model's own Jinja chat templates | yes | yes |
 | Deterministic results across batch shapes | optional | always |
 | Prometheus metrics | yes | yes |
-| GPU execution | yes | **one NVIDIA GPU**, or an Apple GPU through Metal; no AMD. Level for one stream, faster under load: see [Performance](#performance) |
-| Reusable compiled batches (CUDA graphs) | yes | yes, for batches of up to 64 |
+| GPU execution | yes | NVIDIA GPUs (several for tensor and expert parallelism), or an Apple GPU through Metal; no AMD. See [Performance](#performance) |
+| Reusable compiled batches (CUDA graphs) | yes | yes, for batches of up to 256 rows |
 | Scheduling overlapped with the GPU's work | yes | not needed so far: scheduling, sampling and streaming take 0–3% of each step with up to 256 requests at once (Qwen2.5-0.5B on the RTX 2000 Ada), and the GPU is busy 96% of the time. `/metrics` shows the split as `tinyllm_forward_seconds_total` |
 | Quantized weights | yes: FP8, INT8, AWQ, GPTQ, GGUF, bitsandbytes, MXFP4 and more | FP8, 4-bit AWQ/GPTQ and 8-bit GPTQ checkpoints, GGUF files (unpacked to full size), 8-bit integers, and GPT-OSS's MXFP4 experts, on the NVIDIA GPU (the CPU and Apple GPU unpack quantized checkpoints); bfloat16 weights stay 16-bit on the CPU. bitsandbytes checkpoints (4- and 8-bit, unpacked). **GGUF only for Llama-style models with byte-level BPE tokenizers, and no file made by llama.cpp itself has been tried** |
 | Tool calling, with `tool_choice` and strict schemas | yes, with parsers for many model families | yes, for the families that run here: Qwen and Hermes, Mistral, Llama 3, and GPT-OSS's harmony messages |
 | Reasoning parsers, thinking budgets | yes, for many families | yes, for `<think>` models (Qwen3, SmolLM3, DeepSeek-R1 and others) and GPT-OSS's harmony channels (budgets for `<think>` models only) |
-| Speculative decoding | yes: EAGLE (with draft trees), MTP, draft models, n-grams | EAGLE-3 heads, draft models and n-grams, with replies exactly as without it; EAGLE-3 accepts as many tokens a step as SGLang's with the same head. EAGLE-3 draft trees as branches off the main guesses and off each other (`--speculative-eagle-topk`). **No MTP** |
-| LoRA adapters | yes, mixed in batches, loaded and unloaded while running | yes, mixed in batches, chosen by `model` or `lora_path`, loaded and unloaded while running (unloading doesn't free their memory yet) |
+| Speculative decoding | yes: EAGLE (with draft trees), MTP, draft models, n-grams | EAGLE-3 heads, draft models and n-grams, with replies exactly as without it; EAGLE-3 accepts as many tokens a step as SGLang's with the same head. EAGLE-3 draft trees as branches off the main guesses and off each other (`--speculative-eagle-topk`), for a request generating alone (level with SGLang's trees there; with several requests SGLang's are up to 1.15x faster). **No MTP** |
+| LoRA adapters | yes, mixed in batches, loaded and unloaded while running | yes, mixed in batches, chosen by `model` or `lora_path`, loaded and unloaded while running (an unloaded adapter's memory is freed once the requests using it finish) |
 | Architectures | many | Llama-style (Llama, Mistral, Qwen2/3, SmolLM2/3, Phi-3, Granite, Gemma 1–3) and mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, Granite MoE, GPT-OSS, and DeepSeek V2/V3, with only the latent in the cache on the GPUs: on a B200, 2–3.2x behind SGLang on DeepSeek-V2-Lite-Chat and 3.1–5.1x on Qwen3-30B-A3B). **No hybrid attention models (Qwen3-Next, Jamba)** |
 | Sliding-window attention, logit soft-capping | yes | yes |
 | Embedding models | yes | yes, with last-token pooling |
@@ -1221,9 +1289,11 @@ speed is level on those models; what's missing is breadth.
 
 Biggest gaps first, the plan is: the experts' matmul for DeepSeek and other mixtures of experts
 (DeepSeek-V2-Lite 1.2x behind SGLang at one request and 1.4x at 256 on an H100, 1.6-2x decoding
-after a long prompt), dense models' throughput at
-256 requests (1.3x behind on Qwen2.5-0.5B on an H100) and a 7B model's at 32 to 128 (1.1-1.2x behind on a 24 GB card), one stream's small kernels and `tinyllm_linear`'s gap to cuBLAS (decoding and long prompts 1.1-1.5x behind on Qwen3-0.6B), checking
-EAGLE trees' tokens once each, then DeepSeek's multi-token prediction.
+after a long prompt), dense models' throughput at 256 requests on large GPUs (1.3x behind on
+Qwen2.5-0.5B on an H100), long prompts' time to the first token, which is `tinyllm_linear`'s gap to
+cuBLAS (1.3-1.5x behind SGLang 1.0.0 on Qwen3-0.6B on an RTX PRO 4000), one stream's decoding
+(1.05-1.14x behind there), checking EAGLE trees' tokens once each with a tree mask in attention
+(SGLang's trees 1.15x faster with 5 requests at once), then DeepSeek's multi-token prediction.
 
 Other limitations: only BPE tokenizers are supported (not SentencePiece Unigram or WordPiece,
 though that covers the Llama family), embeddings only use last-token pooling, and sliding windows
