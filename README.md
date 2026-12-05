@@ -465,7 +465,8 @@ with one label) is served through `/v1/classify`, which gives each input's label
 label's probability, and SGLang's `/classify`, which gives the raw scores as `embedding` (a
 reward model's one score is its reward). The head reads the final hidden state of the last
 token; the labels' names come from `config.json`'s `id2label`. Texts go in as they are, so a
-conversation is sent already written out with the model's chat template.
+conversation is sent already written out with the model's chat template (a text that starts with
+the BOS token, as Llama 3's template writes it, doesn't get a second one).
 
 ```bash
 curl http://127.0.0.1:8000/classify -H 'Content-Type: application/json' -d '{"text": "..."}'
@@ -1064,21 +1065,34 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   multiplied out, since bitsandbytes rounds its inputs to 8 bits too). SmolLM2-135M and
   Qwen2.5-0.5B: logits within 6e-4 on the CPU and the Apple GPU, the most likely token the same
   at every position, and Qwen's 16 greedy tokens the same (SmolLM2's part ways after 10 in two
-  of the four, at a near-tie). Not run on an NVIDIA GPU.
+  of the four, at a near-tie). On an NVIDIA GPU (RTX PRO 4000), Qwen2.5-0.5B in 32 bits
+  (`PRECISION=f32`): within 1.8e-4 for all four, top token and 16 greedy tokens the same. In 16
+  bits, the default there, the bound is 16-bit rounding instead (twice what the unquantized model
+  differs by in 16 bits, 1.1 on logits up to 27): 0.5 to 1.2, the top token the same at 99-100% of
+  positions, and greedy tokens parting at a near-tie after 0 to 16 tokens, as 16-bit weights do.
 - **Cross-encoders:** `scripts/compare_reranker.py` compares the pairs' tokens and scores with
   `transformers` on seven pairs (short, cut at 512 tokens, accented, Chinese, symbols and URLs,
   stray whitespace): on `cross-encoder/ms-marco-MiniLM-L6-v2` and `BAAI/bge-reranker-base` the
-  tokens are the same and the scores within 5e-6. XLM-RoBERTa's text is normalized with NFKC,
+  tokens are the same and the scores within 5e-6 (on an M1 Max, and again within 5.7e-6 on a Linux
+  x86 machine). XLM-RoBERTa's text is normalized with NFKC,
   which stands in for SentencePiece's own table.
 - **SGLang's frontend language:** `scripts/sgl_frontend_test.py` runs a program in it, with
   `sglang` 0.5.10's Python package, against a tinyllm server (Qwen2.5-0.5B on the Apple GPU):
   `gen` in a chat, `select` among three choices (which scores each choice's tokens), `gen` held
-  to a regex, `fork` and `join`, streaming, and `run_batch`.
+  to a regex, `fork` and `join`, streaming, and `run_batch`. The same passes with `sglang` 1.0.0
+  against Qwen2.5-0.5B on an NVIDIA GPU (RTX PRO 4000 Blackwell).
 - **Classification:** `scripts/classify_test.py` gives SmolLM2-135M a random three-label head;
   the served scores are the head times the `/v1/embeddings` vector (to 6e-7), and the
   probabilities and labels follow from them, and with `transformers` installed its sequence
-  classifier with the same head agrees to within 6e-3 on an NVIDIA GPU (16-bit weights). No real
-  reward model has been run yet.
+  classifier with the same head agrees to within 6e-3 on an NVIDIA GPU (16-bit weights). A real
+  reward model, `Skywork/Skywork-Reward-Llama-3.1-8B-v0.2` on an NVIDIA GPU (RTX PRO 4000, 16-bit
+  weights), through `/classify` on six chat-templated conversations
+  ([`scripts/compare_reward.py`](scripts/compare_reward.py)): the same tokens as the model card
+  tokenizes them, and rewards from -26.3 to 16.2 within 0.14 of `transformers`' own in bfloat16 on
+  the same GPU (whose outputs are themselves rounded to 0.06-0.125 at that size; 32 bits didn't fit
+  the machine's 31 GB of memory). Each right answer scored above the wrong one to the same
+  question. That check found that a template's BOS token got a second one added, which moved
+  the rewards by up to 3.7; it no longer does.
 - **DeepSeek:** random-weight V2 (group-limited softmax routing) and V3 (query latent, sigmoid
   routing with a correction, YaRN with `mscale`) models match `transformers` to within 4.8e-7 on
   the CPU, and on the NVIDIA GPU in 16 bits as closely as `transformers`' own 16-bit mode; so do
@@ -1162,7 +1176,9 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   the CPU: within 3.1e-3, with the same top token at all 220 positions. The NVIDIA GPU in 16 bits
   against the CPU: the same reply, and the same top token at 215 of 220 positions (the other five
   are near-ties, under 0.05 apart). A picture request and a text request give the same replies
-  together as alone.
+  together as alone. On an NVIDIA GPU (RTX PRO 4000) `scripts/vision_test.py` passes with a
+  `--fetch-images` server: the picture fetched from a local web server gives the same reply as
+  sent as data, and a missing URL and a non-picture give errors.
 
 `cargo test` runs the unit tests. The scripts behind these checks are in
 [`scripts/`](scripts/README.md), driving the library through the `harness` example.
@@ -1198,7 +1214,7 @@ speed is level on those models; what's missing is breadth.
 | Embedding models | yes | yes, with last-token pooling |
 | Rerank models | yes | yes: rerankers that judge with "yes" and "no" (Qwen3-Reranker), and cross-encoders with classification heads (BERT and XLM-RoBERTa), the latter on the CPU only |
 | Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data or fetched by URL (`--fetch-images`). **No video, no other vision models** |
-| Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head; no real reward model run yet) |
+| Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head, and with Skywork-Reward-Llama-3.1-8B on an NVIDIA GPU) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |
 | The SGL frontend language (`gen`, `select`, `fork`) | yes | yes, as a backend for it: SGLang's own Python package runs its programs against a tinyllm server (`sgl.RuntimeEndpoint`). tinyllm has no frontend package of its own |

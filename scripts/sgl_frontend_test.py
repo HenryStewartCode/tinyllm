@@ -54,7 +54,7 @@ state = tips.run(topic="sleep")
 print("fork:", repr(state["summary"]))
 assert state["summary"].strip()
 
-pieces = list(answer.run(question="Name a primary colour.", stream=True).text_iter(var_name="answer"))
+pieces = list(answer.run(question="Name the three primary colours.", stream=True).text_iter(var_name="answer"))
 print("stream:", len(pieces), "pieces:", repr("".join(pieces)))
 assert len(pieces) > 1 and "".join(pieces).strip()
 

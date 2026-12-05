@@ -4,13 +4,14 @@ it (PLAIN) and one with it (SPEC) must give identical replies.
 usage: speculative_test.py PLAIN SPEC [concurrency]
 
 PLAIN can also be a file of replies saved before (when the two servers won't fit on one GPU at
-once): `speculative_test.py PLAIN_URL --save FILE` saves them, and then
+once): `speculative_test.py PLAIN_URL --save FILE [concurrency]` saves them, and then
 `speculative_test.py FILE SPEC_URL` compares with them."""
 import json, os, re, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 plain, spec = sys.argv[1:3]
-concurrency = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[2] != "--save" else 1
+at = 4 if spec == "--save" else 3
+concurrency = int(sys.argv[at]) if len(sys.argv) > at else 1
 
 CODE = '''def merge_sorted(a, b):
     result = []

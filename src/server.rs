@@ -2334,10 +2334,11 @@ fn classify_inputs(app: &App, request: &Value) -> Result<Vec<Vec<u32>>, ApiError
         .map_err(|_| ApiError::invalid("the input must be a string, strings or token ids"))?;
     let prompts: Vec<Vec<u32>> = prepare(|| {
         Ok(match &input {
-            EmbeddingInput::Text(text) => vec![tokenizer.encode(text, true)],
-            EmbeddingInput::Texts(texts) => {
-                texts.iter().map(|t| tokenizer.encode(t, true)).collect()
-            }
+            EmbeddingInput::Text(text) => vec![tokenizer.encode_with_prefix_once(text)],
+            EmbeddingInput::Texts(texts) => texts
+                .iter()
+                .map(|t| tokenizer.encode_with_prefix_once(t))
+                .collect(),
             EmbeddingInput::Tokens(tokens) => vec![tokens.clone()],
             EmbeddingInput::TokenLists(lists) => lists.clone(),
         })

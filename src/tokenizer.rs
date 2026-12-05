@@ -252,6 +252,18 @@ impl Tokenizer {
         ids
     }
 
+    /// Like `encode` with the special tokens, except that a text which already starts with the
+    /// leading ones (a conversation written out with a chat template that puts the BOS token in)
+    /// doesn't get them twice.
+    pub fn encode_with_prefix_once(&self, text: &str) -> Vec<u32> {
+        let ids = self.encode(text, true);
+        let n = self.prefix.len();
+        match n > 0 && ids.len() >= 2 * n && ids[n..2 * n] == self.prefix[..] {
+            true => ids[n..].to_vec(),
+            false => ids,
+        }
+    }
+
     /// Token ids to text. Invalid UTF-8 (e.g. half of a multi-byte character) becomes U+FFFD.
     pub fn decode(&self, ids: &[u32]) -> String {
         let bytes: Vec<u8> = ids.iter().flat_map(|&id| self.token_bytes(id)).collect();
@@ -762,6 +774,21 @@ mod tests {
             vec![11, 13, 14, 11]
         );
         assert_eq!(tok.encode("hello <|end|>", false), vec![11, 4, 13]);
+    }
+
+    #[test]
+    fn a_text_starting_with_the_bos_token_gets_no_second_one() {
+        let mut json = toy_json();
+        json["added_tokens"] = json!([{"id": 13, "content": "<|end|>", "special": true}]);
+        json["post_processor"] = json!({
+            "type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": "<|end|>"}}, {"Sequence": {"id": "A"}}],
+            "special_tokens": {"<|end|>": {"id": "<|end|>", "ids": [13]}},
+        });
+        let tok = Tokenizer::from_json(&json).unwrap();
+        assert_eq!(tok.encode("<|end|>hello", true), vec![13, 13, 11]);
+        assert_eq!(tok.encode_with_prefix_once("<|end|>hello"), vec![13, 11]);
+        assert_eq!(tok.encode_with_prefix_once("hello"), vec![13, 11]);
     }
 
     #[test]
