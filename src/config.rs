@@ -27,6 +27,9 @@ const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "deepseek_v2",
     "deepseek_v3",
     "qwen2_5_vl",
+    "qwen2_vl",
+    "qwen3_vl",
+    "jamba",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,10 +117,15 @@ pub struct Config {
     architectures: Vec<String>,
     draft_vocab_size: Option<usize>,
 
-    // Vision-language models (Qwen2.5-VL).
+    // Vision-language models (Qwen2-VL, Qwen2.5-VL, Qwen3-VL).
     pub vision_config: Option<VisionConfig>,
     /// The token that stands for one piece of an image in a prompt.
     pub image_token_id: Option<u32>,
+    /// The token that stands for one piece of a video.
+    pub video_token_id: Option<u32>,
+    /// The tokens around each image or video (and, for Qwen3-VL, each frame of a video).
+    pub vision_start_token_id: Option<u32>,
+    pub vision_end_token_id: Option<u32>,
     eagle_config: Option<Value>,
     topk_method: Option<String>,
     n_group: Option<usize>,
@@ -129,6 +137,16 @@ pub struct Config {
     logits_scaling: Option<f32>,
     residual_multiplier: Option<f32>,
     embedding_multiplier: Option<f32>,
+
+    // Jamba: Mamba layers, with attention every `attn_layer_period` from `attn_layer_offset`.
+    attn_layer_period: Option<usize>,
+    attn_layer_offset: Option<usize>,
+    mamba_d_state: Option<usize>,
+    mamba_d_conv: Option<usize>,
+    mamba_expand: Option<usize>,
+    mamba_dt_rank: Option<Value>,
+    mamba_conv_bias: Option<bool>,
+    mamba_proj_bias: Option<bool>,
 }
 
 /// Tells a field that was left out (`None`) from one set to null (`Some(None)`), for settings
@@ -164,6 +182,8 @@ struct RopeScaling {
     /// Multimodal RoPE: how many of a head's rotation frequencies follow each of a token's three
     /// positions (time, height and width in an image).
     mrope_section: Option<Vec<usize>>,
+    /// Qwen3-VL deals the frequencies out in turn (time, height, width, time, ...) instead.
+    mrope_interleaved: Option<bool>,
 }
 
 impl RopeScaling {
@@ -216,6 +236,23 @@ pub struct LayerShape {
     pub window: Option<usize>,
     /// Its MLP is a mixture of experts (see [`Architecture::experts`]).
     pub sparse: bool,
+    /// A Mamba layer (Jamba's) in place of attention.
+    pub mamba: bool,
+}
+
+/// Jamba's Mamba layers (selective state spaces; see [`crate::mamba`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MambaShape {
+    /// The width inside the layer: `expand * hidden_size`.
+    pub inner: usize,
+    /// Each channel's state size.
+    pub state: usize,
+    /// The causal convolution's width.
+    pub conv: usize,
+    /// The time step's low rank.
+    pub dt_rank: usize,
+    pub conv_bias: bool,
+    pub proj_bias: bool,
 }
 
 /// Where a family keeps its experts' weights.
@@ -271,43 +308,151 @@ pub struct LatentAttention {
     pub v: usize,
 }
 
-/// A vision-language model's image encoder (Qwen2.5-VL's vision transformer; see
-/// [`crate::vision`]).
+/// Which vision encoder a vision-language model has (see [`crate::vision`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionKind {
+    /// Qwen2-VL: LayerNorms, a plain MLP with QuickGELU, attention across each whole frame.
+    Qwen2,
+    /// Qwen2.5-VL: RMS norms, a gated MLP, most layers attending within windows.
+    Qwen25,
+    /// Qwen3-VL: as Qwen2-VL with GELU (tanh), plus learned position embeddings and
+    /// "DeepStack" features from some of its layers, which the language model adds to its
+    /// residual stream after its first few layers.
+    Qwen3,
+}
+
+/// A vision-language model's image encoder (see [`crate::vision`]), from `vision_config`, whose
+/// names differ between the Qwen VL generations.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RawVisionConfig")]
 pub struct VisionConfig {
+    pub kind: VisionKind,
     pub depth: usize,
+    /// The encoder's own width.
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_heads: usize,
     /// The width of what it hands the language model: the model's `hidden_size`.
     pub out_hidden_size: usize,
-    #[serde(default = "default_patch_size")]
     pub patch_size: usize,
-    #[serde(default = "default_merge_size")]
     pub spatial_merge_size: usize,
-    #[serde(default = "default_merge_size")]
     pub temporal_patch_size: usize,
-    #[serde(default = "default_channels", alias = "in_chans")]
     pub in_channels: usize,
-    /// Most layers only attend within windows of this many pixels on a side...
-    #[serde(default = "default_window")]
+    /// Qwen2.5-VL: most layers only attend within windows of this many pixels on a side...
     pub window_size: usize,
     /// ...but these attend across the whole image.
-    #[serde(default)]
     pub fullatt_block_indexes: Vec<usize>,
+    /// Qwen3-VL: how many learned position embeddings (a square grid of them).
+    pub num_position_embeddings: usize,
+    /// Qwen3-VL: the layers whose output (merged like the last's) is added to the language
+    /// model's residual stream, after its layer 0, 1, ... in turn.
+    pub deepstack_visual_indexes: Vec<usize>,
+    /// Qwen2.5-VL: how far apart in time position two frames a second apart are.
+    pub tokens_per_second: Option<f32>,
 }
 
-fn default_patch_size() -> usize {
-    14
+#[derive(Deserialize)]
+struct RawVisionConfig {
+    depth: usize,
+    hidden_size: usize,
+    /// Qwen2-VL calls the encoder's width this, and `hidden_size` the output's.
+    embed_dim: Option<usize>,
+    mlp_ratio: Option<f64>,
+    intermediate_size: Option<usize>,
+    num_heads: usize,
+    out_hidden_size: Option<usize>,
+    patch_size: Option<usize>,
+    spatial_merge_size: Option<usize>,
+    temporal_patch_size: Option<usize>,
+    #[serde(alias = "in_chans")]
+    in_channels: Option<usize>,
+    window_size: Option<usize>,
+    #[serde(default)]
+    fullatt_block_indexes: Vec<usize>,
+    num_position_embeddings: Option<usize>,
+    deepstack_visual_indexes: Option<Vec<usize>>,
+    tokens_per_second: Option<f32>,
 }
-fn default_merge_size() -> usize {
-    2
+
+impl From<RawVisionConfig> for VisionConfig {
+    fn from(raw: RawVisionConfig) -> Self {
+        let kind = match (raw.embed_dim, &raw.deepstack_visual_indexes) {
+            (Some(_), _) => VisionKind::Qwen2,
+            (None, Some(_)) => VisionKind::Qwen3,
+            (None, None) => VisionKind::Qwen25,
+        };
+        let (hidden, out) = match raw.embed_dim {
+            Some(embed) => (embed, raw.hidden_size),
+            None => (
+                raw.hidden_size,
+                raw.out_hidden_size.unwrap_or(raw.hidden_size),
+            ),
+        };
+        let intermediate = raw
+            .intermediate_size
+            .unwrap_or_else(|| (hidden as f64 * raw.mlp_ratio.unwrap_or(4.0)) as usize);
+        Self {
+            kind,
+            depth: raw.depth,
+            hidden_size: hidden,
+            intermediate_size: intermediate,
+            num_heads: raw.num_heads,
+            out_hidden_size: out,
+            patch_size: raw.patch_size.unwrap_or(14),
+            spatial_merge_size: raw.spatial_merge_size.unwrap_or(2),
+            temporal_patch_size: raw.temporal_patch_size.unwrap_or(2),
+            in_channels: raw.in_channels.unwrap_or(3),
+            window_size: raw.window_size.unwrap_or(112),
+            fullatt_block_indexes: raw.fullatt_block_indexes,
+            num_position_embeddings: raw.num_position_embeddings.unwrap_or(0),
+            deepstack_visual_indexes: raw.deepstack_visual_indexes.unwrap_or_default(),
+            tokens_per_second: raw.tokens_per_second,
+        }
+    }
 }
-fn default_channels() -> usize {
-    3
+
+impl VisionConfig {
+    /// Whether layer `l` attends only within windows (Qwen2.5-VL's), not across each frame.
+    pub fn windowed(&self, l: usize) -> bool {
+        self.kind == VisionKind::Qwen25 && !self.fullatt_block_indexes.contains(&l)
+    }
+
+    /// LayerNorms with biases (Qwen2-VL, Qwen3-VL) rather than RMS norms.
+    pub fn layer_norms(&self) -> bool {
+        self.kind != VisionKind::Qwen25
+    }
+
+    /// The width of each token it hands the language model: its embedding, then one DeepStack
+    /// feature for each of [`Self::deepstack_visual_indexes`].
+    pub fn token_width(&self) -> usize {
+        self.out_hidden_size * (1 + self.deepstack_visual_indexes.len())
+    }
 }
-fn default_window() -> usize {
-    112
+
+/// Multimodal RoPE: which of a token's three positions (time, height, width) each of a head's
+/// rotation frequencies turns with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mrope {
+    /// How many frequencies follow each position...
+    pub section: [usize; 3],
+    /// ...either in three runs (Qwen2-VL, Qwen2.5-VL), or dealt out in turn, time, height,
+    /// width, time, ..., each until it has its share, the rest going to time (Qwen3-VL).
+    pub interleaved: bool,
+}
+
+impl Mrope {
+    /// Which position (0 time, 1 height, 2 width) frequency `i` turns with.
+    pub fn axis(&self, i: usize) -> usize {
+        let [t, h, w] = self.section;
+        match self.interleaved {
+            false if i < t => 0,
+            false if i < t + h => 1,
+            false => 2,
+            true if i % 3 == 1 && i < 3 * h => 1,
+            true if i % 3 == 2 && i < 3 * w => 2,
+            true => 0,
+        }
+    }
 }
 
 /// An EAGLE-3 draft head: one decoder layer that guesses a model's next tokens from the model's
@@ -391,10 +536,9 @@ pub struct Architecture {
     pub latent: Option<LatentAttention>,
     /// What makes this an EAGLE-3 draft head rather than a model, if it is one.
     pub eagle3: Option<Eagle3>,
-    /// Multimodal RoPE (Qwen2.5-VL): of each head's rotation frequencies, the first `[0]` turn
-    /// with a token's time position, the next `[1]` with its height and the last `[2]` with its
-    /// width. Text has all three the same, which is plain RoPE.
-    pub mrope: Option<[usize; 3]>,
+    /// Multimodal RoPE (the Qwen VL models): each head's rotation frequencies turn with a
+    /// token's time, height or width position. Text has all three the same, which is plain RoPE.
+    pub mrope: Option<Mrope>,
     /// The mixture of experts in the layers marked `sparse`, if the model has one.
     pub experts: Option<Experts>,
     /// The RoPE speed of each element pair in a head: one list per kind of layer.
@@ -403,6 +547,26 @@ pub struct Architecture {
     /// YaRN, which scales queries and keys up a little along with the context.
     pub rope_scales: Vec<f32>,
     pub layers: Vec<LayerShape>,
+    /// For a hybrid model (Jamba), its Mamba layers' shape.
+    pub mamba: Option<MambaShape>,
+}
+
+/// Some multimodal configs (Qwen3-VL's) keep the language model's settings in `text_config`:
+/// those, with the rest of the top level (the model type, the vision settings, the image tokens)
+/// added where `text_config` doesn't say.
+fn flatten_text_config(json: Value) -> Value {
+    let Value::Object(mut top) = json else {
+        return json;
+    };
+    let Some(Value::Object(mut text)) = top.remove("text_config") else {
+        return Value::Object(top);
+    };
+    for (key, value) in top {
+        if key == "model_type" || !text.contains_key(&key) {
+            text.insert(key, value);
+        }
+    }
+    Value::Object(text)
 }
 
 impl Config {
@@ -410,8 +574,10 @@ impl Config {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let config: Config =
+        let json: Value =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let config: Config = serde_json::from_value(flatten_text_config(json))
+            .with_context(|| format!("parsing {}", path.display()))?;
         config.validate()?;
         Ok(config)
     }
@@ -575,6 +741,7 @@ impl Config {
                 rope_table,
                 window,
                 sparse: self.is_sparse(l),
+                mamba: self.is_mamba(l),
             });
         }
 
@@ -590,7 +757,10 @@ impl Config {
             residual_scale: self.residual_multiplier.unwrap_or(1.0),
             combined_projections: model_type == "phi3",
             norms_after_blocks: matches!(model_type, "gemma2" | "gemma3_text"),
-            head_norms: matches!(model_type, "qwen3" | "gemma3_text" | "qwen3_moe"),
+            head_norms: matches!(
+                model_type,
+                "qwen3" | "gemma3_text" | "qwen3_moe" | "qwen3_vl"
+            ),
             full_qk_norms: model_type == "olmoe",
             attention_sinks: model_type == "gpt_oss",
             latent: self.latent()?,
@@ -600,13 +770,16 @@ impl Config {
             rope_tables,
             rope_scales,
             layers,
+            mamba: self.mamba()?,
         })
     }
 
     /// Multimodal RoPE's split of the rotation frequencies, if the model uses it.
-    fn mrope(&self) -> Result<Option<[usize; 3]>> {
+    fn mrope(&self) -> Result<Option<Mrope>> {
         let scaling = self.rope_parameters_or_scaling();
-        let Some(scaling) = scaling.filter(|s| s.kind() == "mrope") else {
+        // Qwen3-VL's says "default", with a split all the same.
+        let Some(scaling) = scaling.filter(|s| s.kind() == "mrope" || s.mrope_section.is_some())
+        else {
             return Ok(None);
         };
         let section = scaling.mrope_section.clone().unwrap_or(vec![16, 24, 24]);
@@ -615,7 +788,10 @@ impl Config {
             section.len() == 3 && section.iter().sum::<usize>() == half,
             "mrope_section {section:?} doesn't split the {half} rotation frequencies in three"
         );
-        Ok(Some([section[0], section[1], section[2]]))
+        Ok(Some(Mrope {
+            section: [section[0], section[1], section[2]],
+            interleaved: scaling.mrope_interleaved.unwrap_or(false),
+        }))
     }
 
     /// What makes this an EAGLE-3 draft head, if it is one.
@@ -804,7 +980,7 @@ impl Config {
         let sliding = match self.model_type.as_str() {
             // These have no kinds of layer: a window, if there is one, is for all of them.
             "mistral" | "phi3" => self.window_size().is_some(),
-            "qwen2" | "qwen3" | "qwen2_5_vl" => {
+            "qwen2" | "qwen3" | "qwen2_5_vl" | "qwen2_vl" | "qwen3_vl" => {
                 self.use_sliding_window.unwrap_or(false)
                     && l >= self.max_window_layers.unwrap_or(28)
             }
@@ -823,15 +999,57 @@ impl Config {
     fn window_size(&self) -> Option<usize> {
         match (self.model_type.as_str(), self.sliding_window) {
             // Mistral and Qwen and Gemma 3 have a default, where others have none.
-            ("mistral" | "qwen2" | "qwen3" | "smollm3" | "gemma3_text" | "qwen2_5_vl", None) => {
-                Some(4096)
-            }
+            (
+                "mistral" | "qwen2" | "qwen3" | "smollm3" | "gemma3_text" | "qwen2_5_vl"
+                | "qwen2_vl" | "qwen3_vl",
+                None,
+            ) => Some(4096),
             ("gpt_oss", None) => Some(128),
             (_, setting) => setting.flatten(),
         }
     }
 
+    /// Whether layer `l` is a Mamba layer rather than attention (Jamba).
+    fn is_mamba(&self, l: usize) -> bool {
+        match self.model_type.as_str() {
+            "jamba" => {
+                let period = self.attn_layer_period.unwrap_or(8).max(1);
+                l % period != self.attn_layer_offset.unwrap_or(4)
+            }
+            _ => false,
+        }
+    }
+
+    /// Jamba's Mamba layers' shape.
+    fn mamba(&self) -> Result<Option<MambaShape>> {
+        if self.model_type != "jamba" {
+            return Ok(None);
+        }
+        ensure!(
+            self.num_experts.unwrap_or(1) <= 1,
+            "Jamba's mixtures of experts aren't supported yet (only checkpoints with num_experts 1)"
+        );
+        let inner = self.mamba_expand.unwrap_or(2) * self.hidden_size;
+        let dt_rank = match &self.mamba_dt_rank {
+            Some(Value::Number(n)) => n.as_u64().context("mamba_dt_rank")? as usize,
+            // "auto"
+            _ => self.hidden_size.div_ceil(16),
+        };
+        Ok(Some(MambaShape {
+            inner,
+            state: self.mamba_d_state.unwrap_or(16),
+            conv: self.mamba_d_conv.unwrap_or(4),
+            dt_rank,
+            conv_bias: self.mamba_conv_bias.unwrap_or(true),
+            proj_bias: self.mamba_proj_bias.unwrap_or(false),
+        }))
+    }
+
     fn has_rope(&self, l: usize) -> bool {
+        // Jamba's attention has no position embeddings: its Mamba layers know the order.
+        if self.model_type == "jamba" {
+            return false;
+        }
         if let Some(flags) = &self.no_rope_layers {
             return flags.get(l).is_none_or(|&flag| flag != 0);
         }
@@ -985,6 +1203,51 @@ mod tests {
         let config: Config = serde_json::from_value(value).unwrap();
         config.validate().unwrap();
         config
+    }
+
+    #[test]
+    fn mrope_deals_frequencies_in_runs_or_in_turn() {
+        let runs = Mrope {
+            section: [2, 3, 3],
+            interleaved: false,
+        };
+        let axes: Vec<usize> = (0..8).map(|i| runs.axis(i)).collect();
+        assert_eq!(axes, [0, 0, 1, 1, 1, 2, 2, 2]);
+        // Qwen3-VL's [24, 20, 20]: height and width take every third from 1 and 2 until each
+        // has 20, the rest is time's.
+        let turns = Mrope {
+            section: [24, 20, 20],
+            interleaved: true,
+        };
+        let axes: Vec<usize> = (0..64).map(|i| turns.axis(i)).collect();
+        assert_eq!(&axes[..7], &[0, 1, 2, 0, 1, 2, 0]);
+        assert_eq!(&axes[57..], &[0, 1, 2, 0, 0, 0, 0]);
+        assert_eq!(axes.iter().filter(|&&a| a == 1).count(), 20);
+        assert_eq!(axes.iter().filter(|&&a| a == 2).count(), 20);
+    }
+
+    #[test]
+    fn vision_configs_of_each_generation() {
+        let qwen2: VisionConfig = serde_json::from_value(json!({"depth": 32, "embed_dim": 1280,
+            "mlp_ratio": 4, "num_heads": 16, "in_chans": 3, "hidden_size": 1536}))
+        .unwrap();
+        assert_eq!(qwen2.kind, VisionKind::Qwen2);
+        assert_eq!((qwen2.hidden_size, qwen2.out_hidden_size), (1280, 1536));
+        assert_eq!(qwen2.intermediate_size, 5120);
+        assert!(!qwen2.windowed(3));
+        let qwen3: VisionConfig = serde_json::from_value(json!({"depth": 24, "hidden_size": 1024,
+            "intermediate_size": 4096, "num_heads": 16, "out_hidden_size": 2048,
+            "patch_size": 16, "num_position_embeddings": 2304,
+            "deepstack_visual_indexes": [5, 11, 17]}))
+        .unwrap();
+        assert_eq!(qwen3.kind, VisionKind::Qwen3);
+        assert_eq!(qwen3.token_width(), 4 * 2048);
+        // The language model's settings come from text_config.
+        let flat = flatten_text_config(json!({"model_type": "qwen3_vl", "image_token_id": 5,
+            "text_config": {"model_type": "qwen3_vl_text", "hidden_size": 8}}));
+        assert_eq!(flat["model_type"], "qwen3_vl");
+        assert_eq!(flat["hidden_size"], 8);
+        assert_eq!(flat["image_token_id"], 5);
     }
 
     #[test]

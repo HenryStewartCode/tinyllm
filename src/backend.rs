@@ -33,6 +33,13 @@ pub trait Backend: Send {
     /// How many tokens' keys and values fit in the KV cache.
     fn capacity(&self) -> usize;
 
+    /// Whether the model keeps a state per sequence that moves on token by token (a hybrid
+    /// model's Mamba layers), besides keys and values per token. Such a state can't be picked up
+    /// part way along, so cached prefixes aren't reused and nothing is guessed ahead.
+    fn recurrent(&self) -> bool {
+        false
+    }
+
     /// KV slots come in pages of this many consecutive slots, holding consecutive tokens, with
     /// token `p` of a sequence in slot `p % page_size` of its page.
     fn page_size(&self) -> usize {
@@ -156,6 +163,10 @@ impl Backend for CpuBackend {
 
     fn capacity(&self) -> usize {
         self.kv.capacity
+    }
+
+    fn recurrent(&self) -> bool {
+        self.model.recurrent()
     }
 
     fn add_adapter(&mut self, adapter: &LoraAdapter) -> Result<()> {

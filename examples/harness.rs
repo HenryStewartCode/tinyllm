@@ -304,7 +304,7 @@ fn main() {
                 .collect();
             b.attach();
             b.forward(&rows);
-            let mut f = std::fs::File::create(&args[3]).unwrap();
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&args[3]).unwrap());
             for row in 0..n {
                 let Logits::All(l) = b.logits(row) else {
                     panic!()
@@ -357,67 +357,81 @@ fn main() {
             }
         }
         // Greedy generation one token at a time.
-        // A prompt with an image (Qwen2.5-VL): `vlm MODEL IMAGE OUT N TEXT` runs the chat prompt
-        // for the image and TEXT, writes the logits at every position to OUT, and prints the
-        // token ids (each image token as the image placeholder) and N greedy tokens after.
+        // A prompt with an image or a video (the Qwen VL models): `vlm MODEL MEDIA OUT N TEXT`
+        // runs the model's chat prompt for MEDIA and TEXT, writes the logits at every position
+        // to OUT, and prints the token ids (each image token as the image placeholder) and N
+        // greedy tokens after. MEDIA is an image file, or `video:FPS:FRAME,FRAME,...` for a
+        // video given as its frames' image files.
         "vlm" => {
             let dir = Path::new(&args[2]);
-            let picture = tinyllm::vision::decode(&std::fs::read(&args[3]).unwrap()).unwrap();
             let (out_path, n) = (&args[4], args[5].parse::<usize>().unwrap());
             let text = &args[6];
             let tokenizer = Tokenizer::load(dir).unwrap();
             let config = Config::load(dir).unwrap();
-            let vision = config
-                .vision_config
-                .clone()
-                .expect("a vision-language model");
-            let image_token = config.image_token_id.unwrap_or(151655);
-            let patches = tinyllm::vision::Preprocessor::load(dir)
+            let input = tinyllm::vision::ImageInput::load(dir, &config)
                 .unwrap()
-                .prepare(&picture)
-                .unwrap();
-            let count = patches.tokens(vision.spatial_merge_size);
-            let prompt = format!(
-                "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n\
-                 <|vision_start|><|image_pad|><|vision_end|>{text}<|im_end|>\n<|im_start|>assistant\n"
-            );
-            let mut ids = Vec::new();
-            for id in tokenizer.encode(&prompt, false) {
-                match id == image_token {
-                    true => ids.extend(std::iter::repeat_n(image_token, count)),
-                    false => ids.push(id),
+                .expect("a vision-language model");
+            let (kind, patches) = match args[3].strip_prefix("video:") {
+                Some(video) => {
+                    let (fps, frames) = video.split_once(':').expect("video:FPS:FRAMES");
+                    let frames: Vec<Vec<u8>> = frames
+                        .split(',')
+                        .map(|f| std::fs::read(f).unwrap())
+                        .collect();
+                    let patches = input.prepare_video(&frames, fps.parse().unwrap()).unwrap();
+                    ("video", patches)
                 }
+                None => (
+                    "image",
+                    input
+                        .prepare_bytes(&std::fs::read(&args[3]).unwrap())
+                        .unwrap(),
+                ),
+            };
+            eprintln!("grid {:?}", patches.grid);
+            let template = tinyllm::chat::ChatTemplate::load(dir).unwrap().unwrap();
+            let messages = serde_json::json!([{"role": "user", "content": [
+                {"type": kind}, {"type": "text", "text": text}]}]);
+            let rendered = template.render(&messages, None, None, true).unwrap();
+            let tokens = tinyllm::chat::encode_rendered(&tokenizer, &rendered);
+            let timestamp = |t: &str| tokenizer.encode(t, false);
+            let (mut ids, multimodal) =
+                tinyllm::engine::Multimodal::expand(&tokens, &input, vec![patches], &timestamp)
+                    .unwrap();
+            // Stand-ins print as the model's placeholder token, as transformers has it.
+            let placeholder = match kind {
+                "video" => input.video_token.unwrap(),
+                _ => input.image_token,
+            };
+            for image in &multimodal.images {
+                ids[image.start..image.start + image.tokens].fill(placeholder);
             }
-            let start = ids.iter().position(|&id| id == image_token).unwrap();
             // VLM_FORCE=a,b,c: a reply to go on with, whose logits are written too.
-            let prompt_len = ids.len();
             if let Ok(forced) = std::env::var("VLM_FORCE") {
                 ids.extend(forced.split(',').map(|t| t.parse::<u32>().unwrap()));
             }
-            let image = tinyllm::engine::ImagePart {
-                start,
-                tokens: count,
-                patches,
-            };
             let plen = ids.len();
             let total = plen + n + 1;
             let (mut b, _) = open(dir, total, plen.max(8));
             b.attach();
             let t0 = Instant::now();
-            let embeddings = b.encode_image(&image.patches).unwrap();
+            let embeddings: Vec<Vec<f32>> = (multimodal.images.iter())
+                .map(|image| b.encode_image(&image.patches).unwrap())
+                .collect();
+            let count: usize = multimodal.images.iter().map(|i| i.tokens).sum();
             eprintln!(
-                "encoded the image ({count} tokens) in {:.2}s",
+                "encoded the {kind} ({count} tokens) in {:.2}s",
                 t0.elapsed().as_secs_f64()
-            );
-            let dim = embeddings.len() / count;
-            let multimodal = tinyllm::engine::Multimodal::new(
-                prompt_len,
-                vec![image],
-                vision.spatial_merge_size,
             );
             let position = |i: usize| match multimodal.positions.get(i) {
                 Some(&p) => p,
                 None => [(i as i64 + multimodal.delta) as u32; 3],
+            };
+            let embedding = |i: usize| -> Option<&[f32]> {
+                let (k, image) = (multimodal.images.iter().enumerate())
+                    .find(|(_, image)| (image.start..image.start + image.tokens).contains(&i))?;
+                let width = embeddings[k].len() / image.tokens;
+                Some(&embeddings[k][(i - image.start) * width..(i - image.start + 1) * width])
             };
             let slots: Vec<u32> = (0..total as u32).collect();
             let rows: Vec<Row> = (0..plen)
@@ -428,13 +442,11 @@ fn main() {
                     sampling: LogitUse::All,
                     adapter: 0,
                     position: Some(position(i)),
-                    embedding: (start..start + count)
-                        .contains(&i)
-                        .then(|| &embeddings[(i - start) * dim..(i - start + 1) * dim]),
+                    embedding: embedding(i),
                 })
                 .collect();
             b.forward(&rows);
-            let mut file = std::fs::File::create(out_path).unwrap();
+            let mut file = std::io::BufWriter::new(std::fs::File::create(out_path).unwrap());
             for i in 0..plen {
                 let Logits::All(l) = b.logits(i) else {
                     panic!()
@@ -965,6 +977,15 @@ fn main() {
                     })
                 })
                 .collect();
+            println!("{}", serde_json::to_string(&out).unwrap());
+        }
+        // `texts MODEL TEXTS.json`: an encoder embedding model's vectors for `[text, ...]`, as
+        // JSON, for comparing with sentence-transformers' pooling in transformers.
+        "texts" => {
+            let model = tinyllm::encoder::Reranker::load(Path::new(&args[2]), 8).unwrap();
+            let texts: Vec<String> =
+                serde_json::from_str(&std::fs::read_to_string(&args[3]).unwrap()).unwrap();
+            let out: Vec<Vec<f32>> = texts.iter().map(|text| model.embed(text).0).collect();
             println!("{}", serde_json::to_string(&out).unwrap());
         }
         // `linear PTX NAME BM BN THREADS BK ROWS...`: time a `tinyllm_linear` shape on Qwen2.5-7B's

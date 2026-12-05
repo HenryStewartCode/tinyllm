@@ -33,9 +33,12 @@ mkdir -p "$dest"
 echo "Downloading $repo into $dest"
 fetch config.json required
 fetch tokenizer.json required
-for file in tokenizer_config.json generation_config.json chat_template.jinja chat_template.json preprocessor_config.json; do
+for file in tokenizer_config.json generation_config.json chat_template.jinja chat_template.json preprocessor_config.json video_preprocessor_config.json modules.json sentence_bert_config.json; do
   fetch "$file" optional || true
 done
+# How a sentence-transformers embedding model pools its tokens.
+mkdir -p "$dest/1_Pooling"
+fetch 1_Pooling/config.json optional || rmdir "$dest/1_Pooling" 2>/dev/null || true
 if fetch model.safetensors.index.json optional; then
   # Large models are split into shards listed in the index.
   for shard in $(grep -o '"[^"]*\.safetensors"' "$dest/model.safetensors.index.json" | tr -d '"' | sort -u); do

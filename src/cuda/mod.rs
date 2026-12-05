@@ -614,6 +614,9 @@ struct Kernels {
     copy_pages: Kernel,
     vision_attention: Kernel,
     gelu_erf: Kernel,
+    layer_norm: Kernel,
+    vision_activation: Kernel,
+    add_rows_at: Kernel,
 }
 
 impl Kernels {
@@ -710,6 +713,9 @@ impl Kernels {
             copy_pages: gpu.kernel(module, "copy_pages")?,
             vision_attention: gpu.kernel(module, "vision_attention")?,
             gelu_erf: gpu.kernel(module, "gelu_erf")?,
+            layer_norm: gpu.kernel(module, "layer_norm")?,
+            vision_activation: gpu.kernel(module, "vision_activation")?,
+            add_rows_at: gpu.kernel(module, "add_rows_at")?,
             swiglu_bf16: gpu.kernel(module, "swiglu_bf16")?,
             geglu_bf16: gpu.kernel(module, "geglu_bf16")?,
             rope_store_bf16: gpu.kernel(module, "rope_store_bf16")?,
@@ -782,6 +788,11 @@ struct StepData {
     /// The rows given their own embeddings (an image's), and those embeddings.
     override_rows: Vec<u32>,
     overrides: Vec<f32>,
+    /// Qwen3-VL's DeepStack: the rows (of an image) with features to add after each of the
+    /// first `deepstack_layers` layers, and those features, a row's one after another.
+    deepstack_rows: Vec<u32>,
+    deepstack: Vec<f32>,
+    deepstack_layers: usize,
 }
 
 pub struct CudaBackend {
@@ -877,6 +888,8 @@ pub struct CudaBackend {
     vision: Option<vision::VisionTower>,
     /// Where rows given their own embeddings get them from: the embeddings, and the row indices.
     override_values: Growing,
+    deepstack_rows: Growing,
+    deepstack_values: Growing,
     override_rows: Growing,
     /// This GPU's place among several sharing the model, if it does.
     tp: Option<TpLink>,
@@ -998,6 +1011,10 @@ impl CudaBackend {
         let vocab_size = config.vocab_size;
         let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
         let architecture = config.architecture()?;
+        anyhow::ensure!(
+            architecture.mamba.is_none(),
+            "Jamba's Mamba layers only run on the CPU so far (--device cpu)"
+        );
         // The experts this GPU holds: a run of them, GPU 0 the first, when they're split.
         let held = match (&architecture.experts, expert_shard) {
             (Some(spec), (rank, parts)) => {
@@ -1705,6 +1722,8 @@ impl CudaBackend {
                 lora_hidden: Pointer::NULL,
                 vision,
                 override_values: Growing::default(),
+                deepstack_rows: Growing::default(),
+                deepstack_values: Growing::default(),
                 override_rows: Growing::default(),
                 tp: None,
                 ep: None,
@@ -1728,6 +1747,16 @@ impl CudaBackend {
         let k = self.step.override_rows.len();
         if k == 0 {
             return Ok(());
+        }
+        let deepstack = self.step.deepstack_rows.len();
+        if deepstack > 0 {
+            self.deepstack_values
+                .reserve(&self.gpu, self.step.deepstack.len())?;
+            self.deepstack_rows.reserve(&self.gpu, deepstack)?;
+            self.gpu
+                .write(self.deepstack_values.data, &self.step.deepstack)?;
+            self.gpu
+                .write(self.deepstack_rows.data, &self.step.deepstack_rows)?;
         }
         // The previous step has been waited for, so the buffers can be replaced.
         self.override_values.reserve(&self.gpu, k * self.dim)?;
@@ -3073,6 +3102,9 @@ impl CudaBackend {
         step.hidden.clear();
         step.override_rows.clear();
         step.overrides.clear();
+        step.deepstack_rows.clear();
+        step.deepstack.clear();
+        step.deepstack_layers = 0;
         let tables = self.architecture.rope_tables.len();
         step.cos.resize(tables * batch * half, 0.0);
         step.sin.resize(tables * batch * half, 0.0);
@@ -3119,10 +3151,24 @@ impl CudaBackend {
                 match row.embedding {
                     // An image's token: its embedding goes in place of the embedding table's.
                     Some(embedding) => {
-                        assert_eq!(embedding.len(), self.dim, "an embedding of the wrong size");
+                        assert!(
+                            embedding.len().is_multiple_of(self.dim),
+                            "an embedding of the wrong size"
+                        );
                         step.tokens.push(u32::MAX);
                         step.override_rows.push(index as u32);
-                        step.overrides.extend_from_slice(embedding);
+                        step.overrides.extend_from_slice(&embedding[..self.dim]);
+                        // Anything after the embedding is DeepStack features.
+                        let layers = embedding.len() / self.dim - 1;
+                        if layers > 0 {
+                            assert!(
+                                step.deepstack_layers == 0 || step.deepstack_layers == layers,
+                                "image tokens with different numbers of DeepStack features"
+                            );
+                            step.deepstack_layers = layers;
+                            step.deepstack_rows.push(index as u32);
+                            step.deepstack.extend_from_slice(&embedding[self.dim..]);
+                        }
                     }
                     None => {
                         let token = row.token as usize;
@@ -3326,6 +3372,7 @@ impl CudaBackend {
                 FeedForward::Dense { gate_up, down } => (gate_up, down),
                 FeedForward::Sparse(experts) => {
                     self.experts(experts, batch)?;
+                    self.add_deepstack(l)?;
                     self.keep_features(l, batch)?;
                     continue;
                 }
@@ -3354,9 +3401,30 @@ impl CudaBackend {
                 Some((l, 3)),
                 step,
             )?;
+            self.add_deepstack(l)?;
             self.keep_features(l, batch)?;
         }
         Ok(())
+    }
+
+    /// Queue adding Qwen3-VL's DeepStack features for layer `l` to the rows of an image, if this
+    /// step has any.
+    fn add_deepstack(&self, l: usize) -> Result<()> {
+        let layers = self.step.deepstack_layers;
+        if l >= layers {
+            return Ok(());
+        }
+        self.gpu.launch(
+            self.kernels.add_rows_at,
+            [self.step.deepstack_rows.len(), 1],
+            &[
+                Arg::Ptr(self.deepstack_values.data.offset(l * self.dim)),
+                Arg::Int(layers * self.dim),
+                Arg::Ptr(self.deepstack_rows.data),
+                Arg::Ptr(self.x),
+                Arg::Int(self.dim),
+            ],
+        )
     }
 
     /// Queue keeping the residual stream after layer `l`, if it's one of those asked for.
@@ -3450,7 +3518,9 @@ impl CudaBackend {
         self.place_overrides()?;
         let one_launch = self.flash.as_ref().is_none_or(|f| f.launches.len() <= 1)
             && self.mla.as_ref().is_none_or(|m| m.launches.len() <= 1);
-        if batch <= max_recorded_batch() && one_launch {
+        // DeepStack's additions are only for the steps with an image's tokens in them.
+        let deepstack = self.step.deepstack_layers > 0;
+        if batch <= max_recorded_batch() && one_launch && !deepstack {
             let key = (
                 batch,
                 step.any_adapter,

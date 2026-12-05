@@ -6,7 +6,8 @@ and fast structured output, behind OpenAI-, Anthropic- and Ollama-compatible API
 Llama-style models (Llama 2/3, Qwen2.5, Qwen3, Mistral, SmolLM2/3, Phi-3, Granite, Gemma 1–3,
 TinyLlama), mixtures of experts (Qwen3-MoE, Mixtral, OLMoE, Granite MoE, Qwen2-MoE, GPT-OSS,
 DeepSeek V2 and V3),
-reasoning models, embedding models, and Qwen2.5-VL (which reads pictures) straight from Hugging Face checkpoints, on
+reasoning models, embedding models, a hybrid with Mamba layers (Jamba), and the Qwen2-, Qwen2.5- and Qwen3-VL
+models (which read pictures and videos) straight from Hugging Face checkpoints, on
 NVIDIA GPUs, Apple GPUs or the CPU, with no ML framework underneath. Everything from weight loading and
 tokenization to the GPU and SIMD kernels and the HTTP server is here, in about 18,000 lines
 including tests. See [How it compares with SGLang](#how-it-compares-with-sglang) for what's still
@@ -45,7 +46,10 @@ cargo run --release -- -m models/SmolLM2-135M-Instruct --chat
 | `HuggingFaceTB/SmolLM3-3B` | 6 GB | | reasoning model. Verified. |
 | `microsoft/Phi-3-mini-4k-instruct` | 7.6 GB | | Verified. |
 | `Qwen/Qwen3-Embedding-0.6B` | 1.2 GB | | an embedding model, for `/v1/embeddings`. Verified. |
-| `Qwen/Qwen2.5-VL-3B-Instruct` | 7.5 GB | | reads pictures (see [Images](#images)). Verified. |
+| `Qwen/Qwen2.5-VL-3B-Instruct` | 7.5 GB | | reads pictures and videos (see [Images and video](#images-and-video)). Verified. |
+| `Qwen/Qwen2-VL-2B-Instruct`, `Qwen/Qwen3-VL-2B-Instruct` | 4.4 GB, 4.3 GB | | the same (not on the Apple GPU yet). Verified. |
+| `ai21labs/AI21-Jamba-Reasoning-3B` | 6.4 GB | | a hybrid of Mamba and attention layers, CPU only (see [Hybrid models](#hybrid-models-jamba)). Verified. |
+| `BAAI/bge-small-en-v1.5`, `sentence-transformers/all-MiniLM-L6-v2` | 130 MB, 90 MB | | BERT-style embedding models, CPU only. Verified. |
 | `HuggingFaceTB/SmolLM2-360M-Instruct`, `SmolLM2-1.7B-Instruct` | 720 MB, 3.4 GB | | same architecture as the 135M |
 | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` | 2.2 GB | | Llama 2 style tokenizer |
 | `google/gemma-3-1b-it`, `gemma-2-2b-it` | 2 GB, 5 GB | | gated. Checked with random weights only. |
@@ -389,11 +393,12 @@ tinyllm -m models/gpt-oss-20b --serve --batch-size 128 --parallel 16 --cache-mb 
 On the RTX 2000 Ada that's 39 tok/s for one request, 104 for four and 291 for sixteen. The memory
 it leaves is small, hence the smaller batches and cache.
 
-### Images
+### Images and video
 
-Qwen2.5-VL models read pictures, on the CPU, the Apple GPU and NVIDIA GPUs. `download.sh` also
-fetches the `preprocessor_config.json` and `chat_template.json` they need. Send a picture as a data
-URL, the way the OpenAI API takes one:
+Qwen2-VL, Qwen2.5-VL and Qwen3-VL models read pictures and videos, on the CPU and NVIDIA GPUs
+(Qwen2.5-VL on the Apple GPU too; the others' vision encoders aren't there yet). `download.sh`
+also fetches the `preprocessor_config.json`, `video_preprocessor_config.json` and
+`chat_template.json` they need. Send a picture as a data URL, the way the OpenAI API takes one:
 
 ```bash
 IMG=$(base64 < picture.png | tr -d '\n')
@@ -407,22 +412,42 @@ The Anthropic API takes `{"type": "image", "source": {"type": "base64", "media_t
 "data": ...}}` in a message's content, and Ollama's takes `"images": [base64, ...]` on a message
 (`/api/chat`) or on the request (`/api/generate`). PNG, JPEG and WebP work.
 
-How a picture becomes tokens: it's resized to a whole number of 28-pixel blocks, cut into 14-pixel
-patches, and run through the model's vision encoder (a 32-layer transformer that mostly looks
-within windows of 8×8 patches). Each 2×2 group of patches then becomes one token in the prompt, so
-a 448×336 picture is 192 tokens. Those tokens get positions in three dimensions (time, row and
-column) rather than one. Repeating a picture costs nothing extra: the prefix cache recognizes it,
-so a follow-up question about the same picture only runs the new words.
+A video goes in as its frames, each sent like a picture: Qwen's own `{"type": "video", "video":
+[FRAME, ...], "fps": 2}`, or `{"type": "video_url", "video_url": {"url": [FRAME, ...], "fps": 2}}`.
+**Video files themselves aren't decoded** (that needs a video decoder tinyllm doesn't have): a
+`video_url` naming an `.mp4` is refused with that explanation, so take the frames out first
+(`ffmpeg -i clip.mp4 -vf fps=2 frame%03d.png`). `fps` says how many frames a second they were
+taken at (2 if not given, the rate the Qwen processors sample at), which sets the frames' times.
 
-Encoding the 448×336 test picture takes 5 s on the M1 Max's CPU and 0.11 s on the RTX 2000 Ada.
+How a picture becomes tokens: it's resized to a whole number of blocks (28 pixels for Qwen2 and
+2.5-VL, 32 for Qwen3-VL), cut into patches (14 or 16 pixels), and run through the model's vision
+encoder, a transformer over the patches (Qwen2.5-VL's mostly looks within windows of 8×8
+patches; Qwen3-VL's adds learned position embeddings, resampled to the picture's grid). Each 2×2
+group of patches then becomes one token in the prompt, so a 448×336 picture is 192 tokens for
+Qwen2.5-VL. Those tokens get positions in three dimensions (time, row and column) rather than one.
+Qwen3-VL also takes features from three of its encoder's layers ("DeepStack") and adds them to the
+picture's tokens after the language model's first three layers. Repeating a picture costs nothing
+extra: the prefix cache recognizes it, so a follow-up question about the same picture only runs
+the new words.
 
-Pictures are sent as data, or, on a server started with `--fetch-images`, named by `http` or
-`https` URL (up to 20 MB, a few redirects; the server then requests whatever address a client
-names, so it's off unless asked for). Limits for now: there's no video, and
-Qwen2.5-VL is the only vision model. Like `transformers`, tinyllm applies the repetition penalty
-from the model's `generation_config.json` (1.05 here), which is why it may say "picture" where an
-unpenalized run says "image" twice. [`scripts/vision_test.py`](scripts/vision_test.py) tries
-every API format against a running server.
+A video's frames are all resized to the size its first frame resizes to (under the video
+processor's pixel limits; Qwen3-VL's count every frame against its limit), the last frame is
+repeated if there's an odd number, and each pair of frames makes one step of the patches' time,
+as the processors do. Each pair is encoded on its own. Its tokens' time positions step by one per
+pair (Qwen2-VL), or by two per second of video (Qwen2.5-VL); Qwen3-VL instead puts each pair in
+the prompt on its own, after its time as text (`<1.2 seconds>`).
+
+Encoding the 448×336 test picture takes 5 s on the M1 Max's CPU, 0.11 s on the RTX 2000 Ada, and
+0.05–0.09 s on the RTX PRO 4000 (Qwen3-VL-2B and Qwen2-VL-2B); six 448×448 frames take 0.5 s
+there (Qwen2-VL-2B, 768 tokens).
+
+Pictures and frames are sent as data, or, on a server started with `--fetch-images`, named by
+`http` or `https` URL (up to 20 MB, a few redirects; the server then requests whatever address a
+client names, so it's off unless asked for). Like `transformers`, tinyllm applies the repetition
+penalty from the model's `generation_config.json` (1.05 for Qwen2.5-VL), which is why it may say
+"picture" where an unpenalized run says "image" twice.
+[`scripts/vision_test.py`](scripts/vision_test.py) tries every API format against a running
+server.
 
 ### Embeddings
 
@@ -434,6 +459,25 @@ batch; `dimensions` cuts the vectors short first, for models trained to allow th
 curl http://127.0.0.1:8000/v1/embeddings -H 'Content-Type: application/json' \
   -d '{"input": ["The capital of China is Beijing.", "Gravity attracts bodies."]}'
 ```
+
+Embedding models built like BERT, as sentence-transformers saves them (`BAAI/bge-*-en-v1.5`,
+`sentence-transformers/all-MiniLM-L6-v2`), work too, with the pooling their
+`1_Pooling/config.json` names (the first token's final hidden state, or the mean of every
+token's), scaled to length 1 if their `modules.json` has a `Normalize` step, and cut at the
+`max_seq_length` of their `sentence_bert_config.json` (`download.sh` fetches all three). A server
+started on one serves only `/v1/embeddings`, on the CPU in 32 bits, one text at a time (no
+`dimensions`, and no token ids as input):
+
+```bash
+./download.sh BAAI/bge-small-en-v1.5
+tinyllm -m models/bge-small-en-v1.5 --serve
+```
+
+Checked against `transformers` on six texts each (short, past the length limit, accented, CJK,
+whitespace): bge-small-en-v1.5 (first token) within 2.4e-7 and all-MiniLM-L6-v2 (mean, cut at
+256 tokens) within 1.2e-7 of `transformers`' hidden states pooled the same way
+([`scripts/compare_encoder_embeddings.py`](scripts/compare_encoder_embeddings.py)). Max pooling,
+last-token pooling on an encoder, and the GPUs aren't done.
 
 ### Reranking
 
@@ -456,6 +500,36 @@ A server started on one serves only `/v1/rerank` (and `/rerank`), on the CPU in 
 ./download.sh BAAI/bge-reranker-base
 tinyllm -m models/bge-reranker-base --serve
 ```
+
+### Hybrid models (Jamba)
+
+Jamba mixes attention with Mamba layers, which read a sequence in order and carry a state from
+token to token instead of looking back over keys and values (selective state spaces: each token
+goes through a short causal convolution, then moves on each channel's state with a time step,
+`B` and `C` worked out from the token itself; Jamba also normalizes those three). AI21's
+`ai21labs/AI21-Jamba-Reasoning-3B` (26 Mamba layers and 2 attention layers, no mixture of
+experts) runs on the CPU, in 32 bits for the Mamba layers' arithmetic:
+
+```bash
+./download.sh ai21labs/AI21-Jamba-Reasoning-3B
+tinyllm -m models/AI21-Jamba-Reasoning-3B --device cpu --serve
+```
+
+A Mamba layer's state belongs to a sequence, not to each token, so it's kept per running sequence
+(by its first KV slot) and moves on as the sequence's rows come through, prompt chunks and
+generated tokens alike. That has costs the attention-only models don't: a cached prefix can't be
+picked up part way (the state at that point wasn't kept), so a model with Mamba layers doesn't
+reuse the prefix cache, and speculative decoding is refused (a rejected guess would have to be
+taken back out of the state). Jamba checkpoints with a mixture of experts (Jamba 1.5 and the
+original 52B) aren't supported, and neither GPU runs Mamba layers yet: that needs a convolution
+and a scan kernel that neither backend has.
+
+Checked against `transformers` (its PyTorch scan) in 32 bits: logits within 3.4e-5 to 8.6e-5 at
+every position of three prompts (6, 44 and 70 tokens), and the same 32 greedy tokens after each
+([`scripts/compare_hybrid.py`](scripts/compare_hybrid.py)); the tokenizer and chat template give
+the same ids on `scripts/compare_text.py`'s strings and conversations. Through the server, eight
+prompts of 20 to 4,000 words give the same replies alone and all at once
+(`scripts/alone_batched.py`, 1,012 s on 24 threads of the RTX PRO 4000 pod's CPU).
 
 ### Classification and reward models
 
@@ -772,6 +846,8 @@ What makes it a server rather than a loop:
 | [`src/backend.rs`](src/backend.rs) | What a device has to provide, and the CPU implementation. |
 | [`src/cuda/`](src/cuda/mod.rs) | The NVIDIA backend: [loading the driver](src/cuda/api.rs), [the kernels](src/cuda/kernels.cu), and running a batch. |
 | [`src/model.rs`](src/model.rs) | The transformer's batched forward pass on the CPU. |
+| [`src/mamba.rs`](src/mamba.rs) | Jamba's Mamba layers on the CPU, and each sequence's state in them. |
+| [`src/encoder.rs`](src/encoder.rs) | BERT-style encoders on the CPU: cross-encoder rerankers and embedding models, with their WordPiece and unigram tokenizers. |
 | [`src/vision.rs`](src/vision.rs) | Pictures: decoding, resizing into patches, and the vision encoder on the CPU (and on the GPUs in [`metal/vision.rs`](src/metal/vision.rs) and [`cuda/vision.rs`](src/cuda/vision.rs)). |
 | [`src/ops.rs`](src/ops.rs) | Numeric kernels: interleaved weight storage (32- or 16-bit) and a NEON matrix kernel, RMSNorm, RoPE, softmax, SwiGLU, vectorized `exp`. |
 | [`src/pool.rs`](src/pool.rs) | A spinning fork-join thread pool: a forward pass is hundreds of parallel sections lasting microseconds each. |
@@ -1238,7 +1314,19 @@ Checked against Hugging Face `transformers` (float32) and `tokenizers`:
   correctly and that followed their schemas. The Mistral notation has only been run on a model
   with random weights and the real tokenizer.
 - **API:** exercised with the official `openai` Python client.
-- **Images:** Qwen2.5-VL-3B on the CPU against `transformers` in 32 bits: logits within 2.7e-3 at
+- **Images and video:** Qwen2-VL-2B and Qwen3-VL-2B against `transformers` in 32 bits
+  ([`scripts/compare_vlm.py`](scripts/compare_vlm.py), RTX PRO 4000 pod), on the 448×336 test
+  picture (which Qwen3-VL's 32-pixel blocks resample to 448×320, so its resizing is checked too):
+  on the CPU, logits within 1.2e-2 (Qwen2-VL) and 2.5e-3 (Qwen3-VL) at every position, the top
+  token the same at all of them, and the same greedy reply; on the NVIDIA GPU in 32 bits within
+  8.1e-3 (Qwen2-VL); in 16 bits the same greedy replies, the top token the same at 85% (Qwen2-VL)
+  and 99% (Qwen3-VL) of positions, the differences at the picture's own positions, whose scores
+  nothing reads. A six-frame video (448×448, 2 frames a second, given to both as frames) on
+  Qwen2-VL on the CPU: the same 800 prompt tokens, the top token the same at every position, within
+  6.6e-4 at the last, and the same 13-token reply; on the GPU in 16 bits the reply parts ways after
+  4 tokens at a near tie (0.015 apart in `transformers`' own scores). Qwen2.5-VL's logits are
+  bit-identical to before these models were added, on the CPU, the Apple GPU and the NVIDIA GPU.
+- **Images (earlier):** Qwen2.5-VL-3B on the CPU against `transformers` in 32 bits: logits within 2.7e-3 at
   every position of a 220-token picture prompt, and the same greedy reply. The Apple GPU against
   the CPU: within 3.1e-3, with the same top token at all 220 positions. The NVIDIA GPU in 16 bits
   against the CPU: the same reply, and the same top token at 215 of 220 positions (the other five
@@ -1277,11 +1365,11 @@ token by token after long prompts it is ahead everywhere; what's missing otherwi
 | Reasoning parsers, thinking budgets | yes, for many families | yes, for `<think>` models (Qwen3, SmolLM3, DeepSeek-R1 and others) and GPT-OSS's harmony channels (budgets for `<think>` models only) |
 | Speculative decoding | yes: EAGLE (with draft trees), MTP, draft models, n-grams | EAGLE-3 heads, draft models and n-grams, with replies exactly as without it; EAGLE-3 accepts as many tokens a step as SGLang's with the same head. EAGLE-3 draft trees as branches off the main guesses and off each other (`--speculative-eagle-topk`), for a request generating alone (level with SGLang's trees there; with several requests SGLang's are up to 1.15x faster). **No MTP** |
 | LoRA adapters | yes, mixed in batches, loaded and unloaded while running | yes, mixed in batches, chosen by `model` or `lora_path`, loaded and unloaded while running (an unloaded adapter's memory is freed once the requests using it finish) |
-| Architectures | many | Llama-style (Llama, Mistral, Qwen2/3, SmolLM2/3, Phi-3, Granite, Gemma 1–3) and mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, Granite MoE, GPT-OSS, and DeepSeek V2/V3, with only the latent in the cache on the GPUs: on a B200, 2–3.2x behind SGLang on DeepSeek-V2-Lite-Chat and 3.1–5.1x on Qwen3-30B-A3B). **No hybrid attention models (Qwen3-Next, Jamba)** |
+| Architectures | many | Llama-style (Llama, Mistral, Qwen2/3, SmolLM2/3, Phi-3, Granite, Gemma 1–3) and mixtures of experts (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, Granite MoE, GPT-OSS, and DeepSeek V2/V3, with only the latent in the cache on the GPUs: on a B200, 2–3.2x behind SGLang on DeepSeek-V2-Lite-Chat and 3.1–5.1x on Qwen3-30B-A3B). Hybrid models: Jamba without experts (AI21-Jamba-Reasoning-3B), on the CPU only, without prefix caching or speculative decoding (see [Hybrid models](#hybrid-models-jamba)). **No Qwen3-Next or Qwen3.5 (Gated DeltaNet), no Jamba with experts, no hybrid model on a GPU** |
 | Sliding-window attention, logit soft-capping | yes | yes |
-| Embedding models | yes | yes, with last-token pooling |
+| Embedding models | yes | yes: decoders with last-token pooling, and BERT-style encoders (sentence-transformers' bge, MiniLM) with first-token or mean pooling, the latter on the CPU only |
 | Rerank models | yes | yes: rerankers that judge with "yes" and "no" (Qwen3-Reranker), and cross-encoders with classification heads (BERT and XLM-RoBERTa), the latter on the CPU only |
-| Vision | yes, many models, with video | Qwen2.5-VL on the CPU, the Apple GPU and NVIDIA GPUs, pictures sent as data or fetched by URL (`--fetch-images`). **No video, no other vision models** |
+| Vision | yes, many models, with video | Qwen2-VL, Qwen2.5-VL and Qwen3-VL on the CPU and NVIDIA GPUs (Qwen2.5-VL on the Apple GPU too), pictures sent as data or fetched by URL (`--fetch-images`), and videos sent as lists of frames. **Video files aren't decoded; no vision models outside the Qwen VL family** |
 | Reward models | yes | yes: classification heads on decoders, through `/classify` and `/v1/classify` (checked against `transformers` with a random head, and with Skywork-Reward-Llama-3.1-8B on an NVIDIA GPU) |
 | Router across servers | yes: cache-aware, and prefill and decode on separate servers | yes, cache-aware (see [Several servers](#several-servers)). **No separate prefill and decode servers** |
 | One model across GPUs or nodes (tensor, pipeline, expert parallelism) | yes | tensor parallelism for dense models and expert parallelism for mixtures of experts, across the GPUs of one machine (see [Several GPUs](#several-gpus)). **No pipeline parallelism, no multi-node, no quantized models split, and a mixture of experts' attention isn't split yet** |
@@ -1295,6 +1383,14 @@ cuBLAS (1.3-1.5x behind SGLang 1.0.0 on Qwen3-0.6B on an RTX PRO 4000), one stre
 (1.05-1.14x behind there), checking EAGLE trees' tokens once each with a tree mask in attention
 (SGLang's trees 1.15x faster with 5 requests at once), then DeepSeek's multi-token prediction.
 
-Other limitations: only BPE tokenizers are supported (not SentencePiece Unigram or WordPiece,
-though that covers the Llama family), embeddings only use last-token pooling, and sliding windows
+Hybrid models: Qwen3-Next itself is far too big for a 24 GB card, but its architecture (Gated
+DeltaNet layers between gated attention) has small official checkpoints in Qwen3.5
+(`Qwen/Qwen3.5-0.8B`, 2B, 4B, not gated), which also have partial RoPE, an attention output gate,
+a vision encoder and multi-token prediction: that's the next hybrid to do, on the CPU first like
+Jamba. Then Jamba's (and Qwen3.5's) recurrent layers on the NVIDIA GPU, which needs a causal
+convolution and a scan kernel, and keeping states at page boundaries so that hybrid models can
+reuse cached prefixes as SGLang does.
+
+Other limitations: decoders only take BPE tokenizers (not SentencePiece Unigram or WordPiece,
+though that covers the Llama family; the BERT-style encoders have their own), and sliding windows
 limit what attention sees but don't yet save KV cache memory.

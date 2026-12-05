@@ -2848,6 +2848,53 @@ extern "C" __global__ void gelu_erf(float *x, int count) {
         x[i] = 0.5f * x[i] * (1.0f + erff(x[i] * 0.70710678118654752f));
 }
 
+// One block of a warp per row, for the Qwen2-VL and Qwen3-VL vision encoders: LayerNorm,
+// out = (x - mean) / sqrt(variance + eps) * weight + bias, row-major, or in tile layout for the
+// next matmul_bf16 if `chunks` isn't 0.
+extern "C" __global__ void layer_norm(const float *x, void *out, const float *weight,
+                                      const float *bias, int dim, float eps, int chunks) {
+    const int row = blockIdx.x;
+    const float *from = x + (size_t)row * dim;
+    float sum = 0;
+    for (int i = threadIdx.x; i < dim; i += WARP)
+        sum += from[i];
+    const float mean = warp_sum(sum) / dim;
+    float squares = 0;
+    for (int i = threadIdx.x; i < dim; i += WARP)
+        squares += (from[i] - mean) * (from[i] - mean);
+    const float scale = 1.0f / sqrtf(warp_sum(squares) / dim + eps);
+    for (int i = threadIdx.x; i < dim; i += WARP) {
+        const float v = (from[i] - mean) * scale * weight[i] + bias[i];
+        if (chunks)
+            ((__nv_bfloat16 *)out)[tile_index(row, i, chunks)] = __float2bfloat16(v);
+        else
+            ((float *)out)[(size_t)row * dim + i] = v;
+    }
+}
+
+// x = activation(x) for `count` values: 1 for QuickGELU (x * sigmoid(1.702 x), Qwen2-VL's), 2
+// for GELU with the tanh approximation (Qwen3-VL's).
+extern "C" __global__ void vision_activation(float *x, int count, int kind) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    const float v = x[i];
+    if (kind == 1)
+        x[i] = v / (1.0f + expf(-1.702f * v));
+    else
+        x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
+}
+
+// One block per listed row: x[rows[i]] += values[i], rows of `dim` taken `stride` apart (Qwen3-VL's
+// DeepStack features, added to an image's tokens after the language model's first layers).
+extern "C" __global__ void add_rows_at(const float *values, int stride, const int *rows, float *x,
+                                       int dim) {
+    const float *from = values + (size_t)blockIdx.x * stride;
+    float *to = x + (size_t)rows[blockIdx.x] * dim;
+    for (int i = threadIdx.x; i < dim; i += WARP)
+        to[i] += from[i];
+}
+
 extern "C" __global__ void tiles_bf16(const float *x, int cols, __nv_bfloat16 *out, int chunks) {
     const int row = blockIdx.x;
     for (int i = threadIdx.x; i < cols; i += WARP)

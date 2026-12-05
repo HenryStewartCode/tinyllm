@@ -1,6 +1,10 @@
-//! Cross-encoder rerankers built like BERT: an encoder that reads a query and a document together
-//! and a head that scores the pair, as `transformers`' `BertForSequenceClassification` and
-//! `XLMRobertaForSequenceClassification` do (`cross-encoder/ms-marco-MiniLM-*`, `BAAI/bge-reranker-*`).
+//! Encoders built like BERT. Cross-encoder rerankers read a query and a document together and a
+//! head scores the pair, as `transformers`' `BertForSequenceClassification` and
+//! `XLMRobertaForSequenceClassification` do (`cross-encoder/ms-marco-MiniLM-*`,
+//! `BAAI/bge-reranker-*`). Embedding models (sentence-transformers' `BAAI/bge-*-en-v1.5`,
+//! `all-MiniLM-L6-v2`) have no head: a text's vector is its first token's final hidden state or
+//! the mean of all of them, as their `1_Pooling/config.json` says, scaled to length 1 if their
+//! `modules.json` has a `Normalize` step.
 //!
 //! These aren't the decoders the rest of tinyllm runs: every token attends to every other, the
 //! positions are learned vectors, each block normalizes after its residual (LayerNorm, with a
@@ -358,6 +362,50 @@ impl PairTokenizer {
             .collect();
         (ids, types)
     }
+
+    /// A text's tokens on its own, between the opening and closing tokens.
+    fn single(&self, text: &str, limit: usize) -> Vec<u32> {
+        let mut pieces = Vec::new();
+        self.pieces.encode(text, &mut pieces);
+        pieces.truncate(limit.saturating_sub(self.start.len() + self.end.len()));
+        let mut ids = self.start.clone();
+        ids.extend(&pieces);
+        ids.extend(&self.end);
+        ids
+    }
+}
+
+/// How a sentence-transformers model pools and whether it normalizes: from `1_Pooling/config.json`
+/// and `modules.json`, or the first token, unnormalized, without them.
+fn sentence_transformers_pooling(dir: &Path) -> Result<(Pooling, bool)> {
+    let read = |name: &str| -> Value {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null)
+    };
+    let config = read("1_Pooling/config.json");
+    let on = |key: &str| config[key].as_bool().unwrap_or(false);
+    let pooling = match (on("pooling_mode_cls_token"), on("pooling_mode_mean_tokens")) {
+        (_, true) => Pooling::Mean,
+        (true, false) | (false, false) => Pooling::First,
+    };
+    if [
+        "pooling_mode_max_tokens",
+        "pooling_mode_mean_sqrt_len_tokens",
+        "pooling_mode_lasttoken",
+    ]
+    .iter()
+    .any(|key| on(key))
+    {
+        bail!("only first-token and mean pooling are supported");
+    }
+    let normalize = (read("modules.json").as_array().into_iter().flatten()).any(|module| {
+        module["type"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("Normalize"))
+    });
+    Ok((pooling, normalize))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -455,7 +503,17 @@ fn erf(x: f32) -> f32 {
     (if x >= 0.0 { 1.0 - erfc } else { erfc - 1.0 }) as f32
 }
 
-/// A cross-encoder: [`Reranker::score`] reads a query and a document together.
+/// How an embedding model makes one vector of a text's final hidden states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pooling {
+    /// The first token's (`[CLS]`).
+    First,
+    /// The mean of every token's, the special ones included.
+    Mean,
+}
+
+/// An encoder: a cross-encoder ([`Reranker::score`] reads a query and a document together) if it
+/// has a classification head, otherwise an embedding model ([`Reranker::embed`]).
 pub struct Reranker {
     tokenizer: PairTokenizer,
     word: Vec<f32>,
@@ -463,13 +521,19 @@ pub struct Reranker {
     kind: Vec<f32>,
     embedding_norm: LayerNorm,
     blocks: Vec<Block>,
-    head: Head,
+    /// A cross-encoder's head; an embedding model has none.
+    head: Option<Head>,
+    pooling: Pooling,
+    normalize: bool,
     dim: usize,
     heads: usize,
     /// The position of a pair's first token (RoBERTa's start after its padding token's).
     first_position: usize,
     /// The most tokens a pair can have.
     limit: usize,
+    /// The most tokens a text to embed can have: sentence-transformers' `max_seq_length`, if
+    /// `sentence_bert_config.json` gives one.
+    embed_limit: usize,
     labels: usize,
     pool: Pool,
     pub num_params: usize,
@@ -484,7 +548,14 @@ impl Reranker {
                 .with_context(|| format!("config.json has no {name}"))
         };
         let roberta = config["model_type"].as_str() != Some("bert");
-        let prefix = if roberta { "roberta" } else { "bert" };
+        let st = SafeTensors::open(dir)?;
+        // An embedding model is often saved without the head's model around it, so without the
+        // `bert.` or `roberta.` in front of its tensors' names.
+        let prefix = match (roberta, st.contains("embeddings.word_embeddings.weight")) {
+            (_, true) => "",
+            (true, false) => "roberta.",
+            (false, false) => "bert.",
+        };
         let (dim, layers, heads) = (
             field("hidden_size")?,
             field("num_hidden_layers")?,
@@ -512,11 +583,10 @@ impl Reranker {
             dim.is_multiple_of(heads),
             "the heads don't divide the width"
         );
-        let st = SafeTensors::open(dir)?;
-        let embeddings = format!("{prefix}.embeddings");
+        let embeddings = format!("{prefix}embeddings");
         let mut blocks = Vec::with_capacity(layers);
         for l in 0..layers {
-            let p = format!("{prefix}.encoder.layer.{l}");
+            let p = format!("{prefix}encoder.layer.{l}");
             blocks.push(Block {
                 query: Dense::load(&st, &format!("{p}.attention.self.query"), dim, dim)?,
                 key: Dense::load(&st, &format!("{p}.attention.self.key"), dim, dim)?,
@@ -533,22 +603,25 @@ impl Reranker {
                 norm: LayerNorm::load(&st, &format!("{p}.output.LayerNorm"), dim, eps)?,
             });
         }
+        // Without a classification head it's an embedding model.
         let labels = match roberta {
             true => st.shape("classifier.out_proj.weight"),
             false => st.shape("classifier.weight"),
         }
         .and_then(|shape| shape.first().copied())
-        .context("the checkpoint has no classification head, so it isn't a cross-encoder")?;
-        let head = match roberta {
-            true => Head::Roberta {
+        .unwrap_or(0);
+        let head = match (labels, roberta) {
+            (0, _) => None,
+            (_, true) => Some(Head::Roberta {
                 dense: Dense::load(&st, "classifier.dense", dim, dim)?,
                 out: Dense::load(&st, "classifier.out_proj", labels, dim)?,
-            },
-            false => Head::Pooled {
+            }),
+            (_, false) => Some(Head::Pooled {
                 pooler: Dense::load(&st, "bert.pooler.dense", dim, dim)?,
                 classifier: Dense::load(&st, "classifier", labels, dim)?,
-            },
+            }),
         };
+        let (pooling, normalize) = sentence_transformers_pooling(dir)?;
         // RoBERTa counts positions from just past its padding token's.
         let first_position = match roberta {
             true => config["pad_token_id"].as_u64().unwrap_or(1) as usize + 1,
@@ -572,14 +645,56 @@ impl Reranker {
             embedding_norm: LayerNorm::load(&st, &format!("{embeddings}.LayerNorm"), dim, eps)?,
             blocks,
             head,
+            pooling,
+            normalize,
             dim,
             heads,
             first_position,
             limit: (positions - first_position).min(512),
+            embed_limit: (std::fs::read_to_string(dir.join("sentence_bert_config.json")).ok())
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|config| config["max_seq_length"].as_u64())
+                .map_or(usize::MAX, |n| n as usize)
+                .min((positions - first_position).min(512)),
             labels,
             pool: Pool::new(threads),
             num_params: (vocab + positions + kinds) * dim + layers * per_block,
         })
+    }
+
+    /// Whether this is an embedding model (no classification head) rather than a cross-encoder.
+    pub fn embeds(&self) -> bool {
+        self.head.is_none()
+    }
+
+    /// The width of an embedding model's vectors.
+    pub fn width(&self) -> usize {
+        self.dim
+    }
+
+    /// An embedding model's vector for `text` (see the module's documentation), and how many
+    /// tokens it took.
+    pub fn embed(&self, text: &str) -> (Vec<f32>, usize) {
+        let ids = self.tokenizer.single(text, self.embed_limit);
+        let types = vec![0; ids.len()];
+        let hidden = self.hidden(&ids, &types);
+        let dim = self.dim;
+        let mut vector = match self.pooling {
+            Pooling::First => hidden[..dim].to_vec(),
+            Pooling::Mean => {
+                let mut sum = vec![0.0f32; dim];
+                for row in hidden.chunks_exact(dim) {
+                    sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+                }
+                sum.iter_mut().for_each(|s| *s /= ids.len() as f32);
+                sum
+            }
+        };
+        if self.normalize {
+            let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
+            vector.iter_mut().for_each(|v| *v /= length);
+        }
+        (vector, ids.len())
     }
 
     /// How relevant `document` is to `query`, from 0 to 1 (the sigmoid of the model's score;
@@ -610,6 +725,21 @@ impl Reranker {
     }
 
     fn logits(&self, ids: &[u32], types: &[u32]) -> Vec<f32> {
+        let x = self.hidden(ids, types);
+        let pool = &self.pool;
+        let mut scratch = Vec::new();
+        let first = &x[..self.dim];
+        let (hidden, last) = match self.head.as_ref().expect("a cross-encoder has a head") {
+            Head::Pooled { pooler, classifier } => (pooler, classifier),
+            Head::Roberta { dense, out } => (dense, out),
+        };
+        let mut pooled = hidden.apply(pool, &mut scratch, first);
+        pooled.iter_mut().for_each(|value| *value = value.tanh());
+        last.apply(pool, &mut scratch, &pooled)
+    }
+
+    /// Every token's final hidden state, `[tokens, dim]`.
+    fn hidden(&self, ids: &[u32], types: &[u32]) -> Vec<f32> {
         let (dim, heads, n) = (self.dim, self.heads, ids.len());
         let head_dim = dim / heads;
         let pool = &self.pool;
@@ -658,14 +788,7 @@ impl Reranker {
             }
             block.norm.apply(&mut x);
         }
-        let first = &x[..dim];
-        let (hidden, last) = match &self.head {
-            Head::Pooled { pooler, classifier } => (pooler, classifier),
-            Head::Roberta { dense, out } => (dense, out),
-        };
-        let mut pooled = hidden.apply(pool, &mut scratch, first);
-        pooled.iter_mut().for_each(|value| *value = value.tanh());
-        last.apply(pool, &mut scratch, &pooled)
+        x
     }
 }
 

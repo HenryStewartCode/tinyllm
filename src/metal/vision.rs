@@ -1,4 +1,4 @@
-//! Qwen2.5-VL's vision encoder on the Apple GPU: the same steps as on the CPU
+//! Qwen2.5-VL's vision encoder on the Apple GPU (the other Qwen VL models' aren't here yet): the same steps as on the CPU
 //! ([`crate::vision::VisionEncoder`]), with the language model's kernels. Attention is the
 //! language model's too: the image's keys and values are its KV slots, and each patch sees the
 //! slots of its own window (or of the whole image, in the layers that look at all of it).
@@ -37,6 +37,11 @@ pub(super) struct VisionTower {
 
 impl VisionTower {
     pub(super) fn load(loader: &Loader, c: &VisionConfig) -> Result<Self> {
+        ensure!(
+            c.kind == crate::config::VisionKind::Qwen25,
+            "on the Apple GPU only Qwen2.5-VL's vision encoder runs so far; this model's runs on \
+             the CPU (DEVICE=cpu) and NVIDIA GPUs"
+        );
         let d = c.hidden_size;
         let head_dim = d / c.num_heads;
         let (patch_len, merged) = (c.patch_len(), d * c.spatial_merge_size.pow(2));
@@ -209,6 +214,7 @@ impl MetalBackend {
         let Layout {
             order,
             windows,
+            frames,
             input,
             cos,
             sin,
@@ -238,10 +244,13 @@ impl MetalBackend {
         }
         let slots = upload(device, &slots)?;
         let windowed = (upload(device, &window_start)?, upload(device, &window_len)?);
-        let whole = (
-            upload(device, &vec![0u32; n])?,
-            upload(device, &vec![n as u32; n])?,
-        );
+        // The layers without windows look across each frame (all of a picture).
+        let (mut frame_start, mut frame_len) = (vec![0u32; n], vec![0u32; n]);
+        for f in frames.windows(2) {
+            frame_start[f[0]..f[1]].fill(f[0] as u32);
+            frame_len[f[0]..f[1]].fill((f[1] - f[0]) as u32);
+        }
+        let whole = (upload(device, &frame_start)?, upload(device, &frame_len)?);
 
         let k = &self.kernels;
         let norm = |e: &Encoder, from: &Buffer, to: &Buffer, weight: &Buffer| {

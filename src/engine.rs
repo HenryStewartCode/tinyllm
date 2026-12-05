@@ -79,44 +79,98 @@ pub struct Multimodal {
     pub delta: i64,
 }
 
-/// An image in a prompt.
+/// An image in a prompt (or a video, or for Qwen3-VL one frame of a video).
 pub struct ImagePart {
     /// Where its tokens start in the prompt.
     pub start: usize,
     pub tokens: usize,
     pub patches: crate::vision::Patches,
+    /// How far apart in time position its frames are (for a video: one step of its grid).
+    pub time_step: f32,
 }
 
 impl Multimodal {
-    /// Put each image's tokens where a chat template marked it, with one `image_token` per
-    /// image in `tokens`, in the order of `pictures`. Returns the whole prompt.
+    /// Put each image's and video's tokens where a chat template marked it, with one image or
+    /// video token for each in `tokens`, in the order of `media`. For Qwen3-VL, each of a
+    /// video's frames goes in on its own, after its time as text (`timestamp` tokenizes that).
+    /// Returns the whole prompt.
     pub fn expand(
         tokens: &[u32],
-        image_token: u32,
-        pictures: Vec<crate::vision::Patches>,
-        merge: usize,
+        input: &crate::vision::ImageInput,
+        media: Vec<crate::vision::Patches>,
+        timestamp: &dyn Fn(&str) -> Vec<u32>,
     ) -> anyhow::Result<(Vec<u32>, Self)> {
-        let marked = tokens.iter().filter(|&&t| t == image_token).count();
+        let is_video = |t: u32| input.video_token == Some(t);
+        let marked = (tokens.iter())
+            .filter(|&&t| t == input.image_token || is_video(t))
+            .count();
         anyhow::ensure!(
-            marked == pictures.len(),
-            "the prompt has places for {marked} images, but {} came with it",
-            pictures.len()
+            marked == media.len(),
+            "the prompt has places for {marked} images and videos, but {} came with it",
+            media.len()
         );
+        let merge = input.merge;
         let (mut prompt, mut images) = (Vec::with_capacity(tokens.len()), Vec::new());
-        let mut pictures = pictures.into_iter();
-        for &token in tokens {
-            if token != image_token {
+        let mut media = media.into_iter();
+        let mut skip_end = false;
+        for (i, &token) in tokens.iter().enumerate() {
+            if skip_end {
+                skip_end = false;
+                continue;
+            }
+            if token != input.image_token && !is_video(token) {
                 prompt.push(token);
                 continue;
             }
-            let patches = pictures.next().expect("counted above");
-            let (start, count) = (prompt.len(), patches.tokens(merge));
-            prompt.extend((0..count).map(|i| Self::stand_in(patches.hash, i)));
-            images.push(ImagePart {
-                start,
-                tokens: count,
-                patches,
-            });
+            let patches = media.next().expect("counted above");
+            anyhow::ensure!(
+                is_video(token) == patches.video.is_some(),
+                "the prompt has a place for {} where {} came",
+                if is_video(token) {
+                    "a video"
+                } else {
+                    "an image"
+                },
+                if is_video(token) {
+                    "an image"
+                } else {
+                    "a video"
+                },
+            );
+            let mut place = |prompt: &mut Vec<u32>, patches: crate::vision::Patches, step: f32| {
+                let (start, count) = (prompt.len(), patches.tokens(merge));
+                prompt.extend((0..count).map(|i| Self::stand_in(patches.hash, i)));
+                images.push(ImagePart {
+                    start,
+                    tokens: count,
+                    patches,
+                    time_step: step,
+                });
+            };
+            let seconds = patches.video.as_ref().map_or(0.0, |v| v.seconds_per_patch);
+            match input.kind {
+                crate::config::VisionKind::Qwen3 if patches.video.is_some() => {
+                    // The template's own markers around the video give way to each frame's.
+                    let (start, end) = (input.vision_start, input.vision_end);
+                    if start.is_some()
+                        && prompt.last().copied() == start
+                        && tokens.get(i + 1).copied() == end
+                    {
+                        prompt.pop();
+                        skip_end = true;
+                    }
+                    for (frame, time) in patches.split_frames() {
+                        prompt.extend(timestamp(&format!("<{time:.1} seconds>")));
+                        prompt.extend(start);
+                        place(&mut prompt, frame, 1.0);
+                        prompt.extend(end);
+                    }
+                }
+                crate::config::VisionKind::Qwen25 => {
+                    place(&mut prompt, patches, input.tokens_per_second * seconds)
+                }
+                _ => place(&mut prompt, patches, 1.0),
+            }
         }
         let multimodal = Self::new(prompt.len(), images, merge);
         Ok((prompt, multimodal))
@@ -142,10 +196,12 @@ impl Multimodal {
                     let [t, h, w] = image.patches.grid;
                     let (h, w) = (h / merge, w / merge);
                     for frame in 0..t {
+                        // A video's frames are `time_step` apart, rounded down.
+                        let time = (frame as f32 * image.time_step) as u32;
                         for row in 0..h {
                             for col in 0..w {
                                 positions.push([
-                                    current + frame as u32,
+                                    current + time,
                                     current + row as u32,
                                     current + col as u32,
                                 ]);
@@ -1137,18 +1193,25 @@ impl Engine {
         let mut i = 0;
         while i < self.waiting.len() && self.active.len() < self.config.max_parallel {
             let seq = &self.waiting[i];
-            // The last token is always run, so that there are logits to sample from.
-            let cacheable = seq.tokens.len() - 1;
+            // The last token is always run, so that there are logits to sample from. A model
+            // with a state per sequence can't start part way along (see `Backend::recurrent`).
+            let recurrent = self.backend.recurrent();
+            let cacheable = match recurrent {
+                true => 0,
+                false => seq.tokens.len() - 1,
+            };
             let adapter = seq.params.adapter;
             let cached = self.cache.match_len(adapter, &seq.tokens[..cacheable]);
 
             // If a prompt in progress shares a long beginning with this one, wait for it to
             // finish and reuse its work, instead of computing the same thing twice.
-            let wait = self.active.iter().any(|other| {
-                other.is_prefilling()
-                    && other.params.adapter == adapter
-                    && common_prefix_len(&other.tokens, &seq.tokens) >= cached + MIN_SHARED_PREFIX
-            });
+            let wait = !recurrent
+                && self.active.iter().any(|other| {
+                    other.is_prefilling()
+                        && other.params.adapter == adapter
+                        && common_prefix_len(&other.tokens, &seq.tokens)
+                            >= cached + MIN_SHARED_PREFIX
+                });
             if wait {
                 i += 1;
                 continue;
@@ -1386,10 +1449,14 @@ impl Engine {
             let mut finished = None;
             if seq.logits_row.is_some() {
                 if !seq.prompt_committed {
-                    // The prompt is done, so other requests can start using it.
+                    // The prompt is done, so other requests can start using it. (Not with a
+                    // state per sequence, which nothing else can use, and which is kept by the
+                    // sequence's first slot, which committing could swap for a shared one.)
                     seq.prompt_committed = true;
                     let eagle = self.config.speculative.is_some_and(|s| s.eagle);
-                    Self::commit_into(&mut self.cache, seq, eagle);
+                    if !self.backend.recurrent() {
+                        Self::commit_into(&mut self.cache, seq, eagle);
+                    }
                 }
                 finished = match (seq.params.embed, seq.draft) {
                     (true, _) => {
@@ -2465,6 +2532,97 @@ fn new_branch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn media_input(kind: crate::config::VisionKind) -> crate::vision::ImageInput {
+        let preprocessor = crate::vision::Preprocessor {
+            min_pixels: 0,
+            max_pixels: 1 << 30,
+            patch_size: 2,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            mean: [0.0; 3],
+            std: [1.0; 3],
+        };
+        crate::vision::ImageInput {
+            preprocessor: preprocessor.clone(),
+            video: preprocessor,
+            kind,
+            image_token: 10,
+            video_token: Some(11),
+            vision_start: Some(1),
+            vision_end: Some(2),
+            merge: 2,
+            tokens_per_second: 2.0,
+        }
+    }
+
+    fn video(frames: usize, fps: f64) -> crate::vision::Patches {
+        let picture = crate::vision::Picture {
+            width: 8,
+            height: 4,
+            rgb: vec![0; 8 * 4 * 3],
+        };
+        let input = media_input(crate::config::VisionKind::Qwen2);
+        (input.video)
+            .prepare_video(
+                &vec![picture; frames],
+                fps,
+                crate::config::VisionKind::Qwen2,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn videos_take_positions_in_time() {
+        // 4 frames at 1 fps: 2 groups of 2 x 1 tokens, 2 s apart.
+        let tokens = [5, 1, 11, 2, 6];
+        let input = media_input(crate::config::VisionKind::Qwen25);
+        let (prompt, m) =
+            Multimodal::expand(&tokens, &input, vec![video(4, 1.0)], &|_| vec![]).unwrap();
+        assert_eq!(prompt.len(), 4 + 4);
+        let positions: Vec<[u32; 3]> = m.positions.clone();
+        // Qwen2.5-VL: 2 tokens a second, 2 s a group, so the second group is 4 on in time.
+        assert_eq!(
+            &positions[2..6],
+            &[[2, 2, 2], [2, 2, 3], [6, 2, 2], [6, 2, 3]]
+        );
+        // The text after carries on past the larger side (2 tokens wide).
+        assert_eq!(positions[6], [4; 3]);
+        // Qwen2-VL steps one a group.
+        let input = media_input(crate::config::VisionKind::Qwen2);
+        let (_, m) = Multimodal::expand(&tokens, &input, vec![video(4, 1.0)], &|_| vec![]).unwrap();
+        assert_eq!(m.positions[4], [3, 2, 2]);
+        // An image where a video's place is, or the other way round, is refused.
+        let picture = media_input(crate::config::VisionKind::Qwen2)
+            .preprocessor
+            .prepare(&crate::vision::Picture {
+                width: 8,
+                height: 4,
+                rgb: vec![0; 96],
+            })
+            .unwrap();
+        assert!(Multimodal::expand(&tokens, &input, vec![picture], &|_| vec![]).is_err());
+    }
+
+    #[test]
+    fn qwen3_videos_go_in_frame_by_frame_with_times() {
+        let tokens = [5, 1, 11, 2, 6];
+        let input = media_input(crate::config::VisionKind::Qwen3);
+        let timestamp = |text: &str| vec![100 + text.len() as u32];
+        let (prompt, m) =
+            Multimodal::expand(&tokens, &input, vec![video(4, 2.0)], &timestamp).unwrap();
+        // "<0.2 seconds>" is 13 characters: the template's markers give way to each frame's.
+        let s = |i: usize| Multimodal::stand_in(m.images[i].patches.hash, 0);
+        let t = |i: usize| Multimodal::stand_in(m.images[i].patches.hash, 1);
+        assert_eq!(
+            prompt,
+            vec![5, 113, 1, s(0), t(0), 2, 113, 1, s(1), t(1), 2, 6]
+        );
+        assert_eq!(m.images.len(), 2);
+        // Each frame is an image of its own: no step in time.
+        assert_eq!(m.positions[3], [3, 3, 3]);
+        assert_eq!(m.positions[8], [8, 8, 8]);
+    }
 
     #[test]
     fn triggers_are_found_across_tokens() {

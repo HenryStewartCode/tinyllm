@@ -34,6 +34,8 @@ pub struct KvPool {
     /// Per layer, `[capacity, k_dim]` and `[capacity, v_dim]`.
     pub k: Vec<Vec<f32>>,
     pub v: Vec<Vec<f32>>,
+    /// Each sequence's state in a hybrid model's Mamba layers (see [`crate::mamba`]).
+    pub recurrent: crate::mamba::States,
 }
 
 impl KvPool {
@@ -44,6 +46,7 @@ impl KvPool {
             capacity,
             k: arrays(k_dim),
             v: arrays(v_dim),
+            recurrent: Default::default(),
         }
     }
 }

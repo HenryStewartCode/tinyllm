@@ -302,9 +302,10 @@ fn main() -> Result<()> {
         );
     }
     if args.model.is_some() && tinyllm::encoder::is_encoder(args.model()) {
-        // A cross-encoder (BERT, XLM-RoBERTa): not a model that generates, only one to rerank with.
+        // An encoder (BERT, XLM-RoBERTa): not a model that generates, only one to rerank or
+        // embed with.
         if !args.serve {
-            bail!("this model is a cross-encoder, which only reranks: start it with --serve");
+            bail!("this model is an encoder, which only reranks or embeds: start it with --serve");
         }
         let start = Instant::now();
         let threads = args.threads.unwrap_or_else(default_threads);
@@ -314,7 +315,12 @@ fn main() -> Result<()> {
             |n| n.to_string_lossy().into_owned(),
         );
         eprintln!(
-            "Loaded the cross-encoder {name} with {}M parameters on the CPU in {:.1}s",
+            "Loaded the {} {name} with {}M parameters on the CPU in {:.1}s",
+            if reranker.embeds() {
+                "embedding model"
+            } else {
+                "cross-encoder"
+            },
             reranker.num_params / 1_000_000,
             start.elapsed().as_secs_f64()
         );
@@ -493,6 +499,9 @@ fn main() -> Result<()> {
             ScheduleArg::Lpm => SchedulePolicy::Lpm,
         },
     };
+    if backend.recurrent() && engine_config.speculative.is_some() {
+        bail!("speculative decoding doesn't work with a model's Mamba layers yet");
+    }
     let draft = match (standalone, &args.speculative_draft_model_path) {
         (true, Some(path)) => Some(load_draft(
             path,

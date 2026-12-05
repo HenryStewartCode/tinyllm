@@ -111,8 +111,25 @@ impl Tokenizer {
         let path = dir.join("tokenizer.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let json: Value =
+        let mut json: Value =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // transformers also adds the tokens `tokenizer_config.json` lists that `tokenizer.json`
+        // doesn't (Qwen2-VL's `<|image_pad|>` is only there).
+        let config = std::fs::read_to_string(dir.join("tokenizer_config.json")).unwrap_or_default();
+        let config: Value = serde_json::from_str(&config).unwrap_or(Value::Null);
+        if let (Some(decoder), Some(added)) = (
+            config["added_tokens_decoder"].as_object(),
+            json["added_tokens"].as_array_mut(),
+        ) {
+            for (id, token) in decoder {
+                let Ok(id) = id.parse::<u64>() else { continue };
+                if token["content"].is_string() && !added.iter().any(|a| a["id"] == id) {
+                    let mut token = token.clone();
+                    token["id"] = id.into();
+                    added.push(token);
+                }
+            }
+        }
         Self::from_json(&json)
     }
 

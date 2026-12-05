@@ -162,6 +162,29 @@ impl SafeTensors {
                 })
                 .collect();
         }
+        // Newer multimodal checkpoints (Qwen3-VL's) nest the language model and the vision
+        // encoder: `model.language_model.*` is where `model.*` would be, `model.visual.*` where
+        // `visual.*` would.
+        if st
+            .tensors
+            .keys()
+            .any(|name| name.starts_with("model.language_model."))
+        {
+            st.tensors = std::mem::take(&mut st.tensors)
+                .into_iter()
+                .map(|(name, entry)| {
+                    let name = match (
+                        name.strip_prefix("model.language_model."),
+                        name.strip_prefix("model.visual."),
+                    ) {
+                        (Some(rest), _) => format!("model.{rest}"),
+                        (_, Some(rest)) => format!("visual.{rest}"),
+                        _ => name,
+                    };
+                    (name, entry)
+                })
+                .collect();
+        }
         if let Some(fallback) = fallback
             && !st.tensors.contains_key("model.embed_tokens.weight")
         {

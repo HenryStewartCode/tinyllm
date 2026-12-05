@@ -43,6 +43,7 @@ pub mod engine;
 pub mod gguf;
 pub mod grammar;
 pub mod lora;
+pub mod mamba;
 #[cfg_attr(not(target_os = "macos"), path = "metal/unsupported.rs")]
 pub mod metal;
 pub mod model;

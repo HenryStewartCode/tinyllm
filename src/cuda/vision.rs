@@ -1,4 +1,4 @@
-//! Qwen2.5-VL's vision encoder on NVIDIA GPUs: the same steps as on the CPU
+//! The Qwen VL models' vision encoders on NVIDIA GPUs: the same steps as on the CPU
 //! ([`crate::vision::VisionEncoder`]), with the language model's matrix, norm and RoPE kernels.
 //! Attention has its own kernel (`vision_attention`), since the language model's keep a score per
 //! key (too much for a whole image) or read keys in pages of 16 (which windows don't fill).
@@ -8,23 +8,48 @@ use super::{
     CudaBackend, Matrix, PADDING_ROWS, Precision, SWIGLU_COLUMNS, TILE, input_buffer,
     launch_matmul, to_tiles,
 };
-use crate::config::VisionConfig;
+use crate::config::{VisionConfig, VisionKind};
 use crate::safetensors::SafeTensors;
-use crate::vision::{EPS, Layout, Patches, layout, unorder};
+use crate::vision::{EPS, Layout, Patches, layout, position_embeddings, reorder, unorder};
 use anyhow::{Context, Result, ensure};
 
 /// The largest head `vision_attention` takes.
 const VISION_HEAD: usize = 128;
 
+/// A norm's weights: RMS (no bias) or LayerNorm.
+#[derive(Clone, Copy)]
+struct Norm {
+    weight: Pointer,
+    bias: Option<Pointer>,
+}
+
+enum Mlp {
+    /// The gate and up projections, stacked, each padded with zero rows to a multiple of 16, as
+    /// `down` is with zero columns.
+    Gated { gate_up: Matrix, down: Matrix },
+    /// `fc2(act(fc1(x)))`; `activation` as `vision_activation` takes it.
+    Plain {
+        fc1: Matrix,
+        fc2: Matrix,
+        activation: usize,
+    },
+}
+
 struct Block {
-    norm1: Pointer,
+    norm1: Norm,
     qkv: Matrix,
     proj: Matrix,
-    norm2: Pointer,
-    /// The MLP's gate and up projections, stacked, each padded with zero rows to a multiple of
-    /// 16, as `down` is with zero columns.
-    gate_up: Matrix,
-    down: Matrix,
+    norm2: Norm,
+    mlp: Mlp,
+}
+
+/// A merger: a norm over each patch (or over each block of patches, for DeepStack's), then
+/// `fc2(gelu(fc1(x)))`.
+struct Merger {
+    norm: Norm,
+    whole_block: bool,
+    fc1: Matrix,
+    fc2: Matrix,
 }
 
 /// The vision encoder's weights on the GPU.
@@ -33,10 +58,12 @@ pub(super) struct VisionTower {
     /// The MLP's width, padded to a multiple of 16.
     inner: usize,
     patch_embed: Matrix,
+    /// Qwen3-VL's learned position embeddings, kept on the CPU, which resamples them to each
+    /// image's grid.
+    pos_embed: Option<Vec<f32>>,
     blocks: Vec<Block>,
-    merger_norm: Pointer,
-    fc1: Matrix,
-    fc2: Matrix,
+    merger: Merger,
+    deepstack: Vec<Merger>,
 }
 
 /// What loading needs.
@@ -73,23 +100,70 @@ impl VisionTower {
             precision,
             num_params,
         };
+        let layer = c.layer_norms();
+        let names = c.names();
         let mut blocks = Vec::with_capacity(c.depth);
         for i in 0..c.depth {
             let p = format!("visual.blocks.{i}");
-            let mlp = |name: &str| format!("{p}.mlp.{name}");
+            let mlp = |k: usize| format!("{p}.mlp.{}", names.mlp[k]);
             blocks.push(Block {
-                norm1: l.vector(&format!("{p}.norm1.weight"), d)?,
+                norm1: l.norm(&format!("{p}.norm1"), d, layer)?,
                 qkv: l.padded(&[format!("{p}.attn.qkv")], [3 * d, d], [3 * d, d])?,
                 proj: l.padded(&[format!("{p}.attn.proj")], [d, d], [d, d])?,
-                norm2: l.vector(&format!("{p}.norm2.weight"), d)?,
-                gate_up: l.padded(
-                    &[mlp("gate_proj"), mlp("up_proj")],
-                    [c.intermediate_size, d],
-                    [inner, d],
-                )?,
-                down: l.padded(&[mlp("down_proj")], [d, c.intermediate_size], [d, inner])?,
+                norm2: l.norm(&format!("{p}.norm2"), d, layer)?,
+                mlp: match c.kind {
+                    VisionKind::Qwen25 => Mlp::Gated {
+                        gate_up: l.padded(
+                            &[mlp(0), mlp(1)],
+                            [c.intermediate_size, d],
+                            [inner, d],
+                        )?,
+                        down: l.padded(&[mlp(2)], [d, c.intermediate_size], [d, inner])?,
+                    },
+                    kind => Mlp::Plain {
+                        fc1: l.padded(&[mlp(0)], [c.intermediate_size, d], [inner, d])?,
+                        fc2: l.padded(&[mlp(1)], [d, c.intermediate_size], [d, inner])?,
+                        activation: match kind {
+                            VisionKind::Qwen2 => 1,
+                            _ => 2,
+                        },
+                    },
+                },
             });
         }
+        let mut merger = |[norm, fc1, fc2]: [String; 3], whole_block: bool| -> Result<Merger> {
+            Ok(Merger {
+                norm: l.norm(&norm, if whole_block { merged } else { d }, layer)?,
+                whole_block,
+                fc1: l.padded(&[fc1], [merged, merged], [merged, merged])?,
+                fc2: l.padded(
+                    &[fc2],
+                    [c.out_hidden_size, merged],
+                    [c.out_hidden_size, merged],
+                )?,
+            })
+        };
+        let main = merger(names.merger.map(|n| format!("visual.{n}")), false)?;
+        let deepstack = (0..c.deepstack_visual_indexes.len())
+            .map(|j| {
+                let p = format!("visual.deepstack_merger_list.{j}");
+                merger(
+                    [
+                        format!("{p}.norm"),
+                        format!("{p}.linear_fc1"),
+                        format!("{p}.linear_fc2"),
+                    ],
+                    true,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let pos_embed = match c.num_position_embeddings {
+            0 => None,
+            count => {
+                *l.num_params += count * d;
+                Some(st.load("visual.pos_embed.weight", &[count, d])?)
+            }
+        };
         Ok(Self {
             config: c.clone(),
             inner,
@@ -99,23 +173,26 @@ impl VisionTower {
                 [d, patch_len],
                 [d, patch_len],
             )?,
+            pos_embed,
             blocks,
-            merger_norm: l.vector("visual.merger.ln_q.weight", d)?,
-            fc1: l.padded(
-                &["visual.merger.mlp.0".to_string()],
-                [merged, merged],
-                [merged, merged],
-            )?,
-            fc2: l.padded(
-                &["visual.merger.mlp.2".to_string()],
-                [c.out_hidden_size, merged],
-                [c.out_hidden_size, merged],
-            )?,
+            merger: main,
+            deepstack,
         })
     }
 }
 
 impl Loader<'_> {
+    /// A norm's weight, and its bias if it's a LayerNorm.
+    fn norm(&mut self, name: &str, len: usize, layer: bool) -> Result<Norm> {
+        Ok(Norm {
+            weight: self.vector(&format!("{name}.weight"), len)?,
+            bias: match layer {
+                true => Some(self.vector(&format!("{name}.bias"), len)?),
+                false => None,
+            },
+        })
+    }
+
     fn vector(&mut self, name: &str, len: usize) -> Result<Pointer> {
         let values = self.st.load(name, &[len])?;
         *self.num_params += len;
@@ -277,6 +354,7 @@ impl CudaBackend {
         let Layout {
             order,
             windows,
+            frames,
             input,
             cos,
             sin,
@@ -318,15 +396,18 @@ impl CudaBackend {
         let gate_up = b.floats(rows * 2 * inner)?;
         let gated = b.input(precision, rows, inner)?;
         let (cos, sin) = (b.upload(&cos)?, b.upload(&sin)?);
-        // The patches are their own KV slots. Each sees its window's, or every one.
+        // The patches are their own KV slots. Each sees its window's, or its frame's.
         let slots = b.upload(&(0..n as i32).collect::<Vec<_>>())?;
-        let (mut window_start, mut window_len) = (vec![0i32; n], vec![0i32; n]);
-        for w in windows.windows(2) {
-            window_start[w[0]..w[1]].fill(w[0] as i32);
-            window_len[w[0]..w[1]].fill((w[1] - w[0]) as i32);
-        }
-        let windowed = (b.upload(&window_start)?, b.upload(&window_len)?);
-        let whole = (b.upload(&vec![0i32; n])?, b.upload(&vec![n as i32; n])?);
+        let mut segments = |starts: &[usize]| -> Result<(Pointer, Pointer)> {
+            let (mut first, mut len) = (vec![0i32; n], vec![0i32; n]);
+            for w in starts.windows(2) {
+                first[w[0]..w[1]].fill(w[0] as i32);
+                len[w[0]..w[1]].fill((w[1] - w[0]) as i32);
+            }
+            Ok((b.upload(&first)?, b.upload(&len)?))
+        };
+        let windowed = segments(&windows)?;
+        let whole = segments(&frames)?;
         let token_rows = tokens + PADDING_ROWS;
         // `[n, d]` row-major is `[tokens, merged]`.
         let normed = b.floats(token_rows * merged)?;
@@ -335,39 +416,60 @@ impl CudaBackend {
             Precision::F32 => normed,
         };
         let hidden = b.floats(token_rows * merged)?;
-        let out = b.floats(token_rows * out_dim)?;
+        let outs = (0..1 + tower.deepstack.len())
+            .map(|_| b.floats(token_rows * out_dim))
+            .collect::<Result<Vec<_>>>()?;
 
         let matmul = |w: &Matrix, input: Pointer, batch: usize, output: Pointer, add: bool| {
             launch_matmul(gpu, k, precision, w, input, batch, output, add)
         };
-        let norm = |weight: Pointer| match precision {
-            Precision::Bf16 => gpu.launch(
-                k.rmsnorm_bf16,
-                [n, 1],
-                &[
-                    Arg::Ptr(x),
-                    Arg::Ptr(xb),
-                    Arg::Ptr(weight),
-                    Arg::Int(d),
-                    Arg::Float(EPS),
-                    Arg::Ptr(Pointer::NULL),
-                    Arg::Int(d / TILE),
-                    Arg::Int(d),
-                ],
-            ),
-            Precision::F32 => gpu.launch(
-                k.rmsnorm,
-                [n, 1],
-                &[
-                    Arg::Ptr(x),
-                    Arg::Ptr(xb),
-                    Arg::Ptr(weight),
-                    Arg::Int(d),
-                    Arg::Float(EPS),
-                    Arg::Ptr(Pointer::NULL),
-                ],
-            ),
-        };
+        // Normalize `count` rows of `dim` from `from` into `to`, in the tile layout if `tiles`.
+        let norm_rows =
+            |norm: Norm, from: Pointer, to: Pointer, count: usize, dim: usize, tiles: bool| {
+                let chunks = if tiles { dim / TILE } else { 0 };
+                match (norm.bias, tiles) {
+                    (Some(bias), _) => gpu.launch(
+                        k.layer_norm,
+                        [count, 1],
+                        &[
+                            Arg::Ptr(from),
+                            Arg::Ptr(to),
+                            Arg::Ptr(norm.weight),
+                            Arg::Ptr(bias),
+                            Arg::Int(dim),
+                            Arg::Float(EPS),
+                            Arg::Int(chunks),
+                        ],
+                    ),
+                    (None, true) => gpu.launch(
+                        k.rmsnorm_bf16,
+                        [count, 1],
+                        &[
+                            Arg::Ptr(from),
+                            Arg::Ptr(to),
+                            Arg::Ptr(norm.weight),
+                            Arg::Int(dim),
+                            Arg::Float(EPS),
+                            Arg::Ptr(Pointer::NULL),
+                            Arg::Int(chunks),
+                            Arg::Int(dim),
+                        ],
+                    ),
+                    (None, false) => gpu.launch(
+                        k.rmsnorm,
+                        [count, 1],
+                        &[
+                            Arg::Ptr(from),
+                            Arg::Ptr(to),
+                            Arg::Ptr(norm.weight),
+                            Arg::Int(dim),
+                            Arg::Float(EPS),
+                            Arg::Ptr(Pointer::NULL),
+                        ],
+                    ),
+                }
+            };
+        let norm = |weights: Norm| norm_rows(weights, x, xb, n, d, precision == Precision::Bf16);
         // 32-bit values into the tile layout, for the next 16-bit matrix.
         let tiles = |from: Pointer, count: usize, cols: usize, to: Pointer| {
             gpu.launch(
@@ -381,12 +483,56 @@ impl CudaBackend {
                 ],
             )
         };
+        let activate = |values: Pointer, count: usize, kind: usize| match kind {
+            0 => gpu.launch_blocks(
+                k.gelu_erf,
+                [count.div_ceil(256), 1],
+                256,
+                &[Arg::Ptr(values), Arg::Int(count)],
+            ),
+            _ => gpu.launch_blocks(
+                k.vision_activation,
+                [count.div_ceil(256), 1],
+                256,
+                &[Arg::Ptr(values), Arg::Int(count), Arg::Int(kind)],
+            ),
+        };
+        // Each block of patches becomes one token: normalized row-major in both precisions,
+        // since `[n, d]` only reads as `[tokens, merged]` that way.
+        let merge = |merger: &Merger, out: Pointer| -> Result<()> {
+            match merger.whole_block {
+                true => norm_rows(merger.norm, x, normed, tokens, merged, false)?,
+                false => norm_rows(merger.norm, x, normed, n, d, false)?,
+            }
+            if precision == Precision::Bf16 {
+                tiles(normed, tokens, merged, m_input)?;
+            }
+            matmul(&merger.fc1, m_input, tokens, hidden, false)?;
+            activate(hidden, tokens * merged, 0)?;
+            let fc2_input = match precision {
+                Precision::Bf16 => {
+                    tiles(hidden, tokens, merged, m_input)?;
+                    m_input
+                }
+                Precision::F32 => hidden,
+            };
+            matmul(&merger.fc2, fc2_input, tokens, out, false)
+        };
 
-        matmul(&tower.patch_embed, in_tiles, n, x, false)?;
+        // Qwen3-VL's position embeddings go in first, for the patch embedding to add to.
+        let embed_into = match &tower.pos_embed {
+            Some(table) => {
+                let added = position_embeddings(table, d, patches.grid, c.spatial_merge_size);
+                gpu.write_now(x, &reorder(&order, &added, unit * d))?;
+                true
+            }
+            None => false,
+        };
+        matmul(&tower.patch_embed, in_tiles, n, x, embed_into)?;
         for (l, block) in tower.blocks.iter().enumerate() {
-            let (starts, lens) = match c.fullatt_block_indexes.contains(&l) {
-                true => whole,
-                false => windowed,
+            let (starts, lens) = match c.windowed(l) {
+                true => windowed,
+                false => whole,
             };
             norm(block.norm1)?;
             matmul(&block.qkv, xb, n, qkv, false)?;
@@ -430,64 +576,63 @@ impl CudaBackend {
                 Precision::F32 => matmul(&block.proj, attended, n, x, true)?,
             }
             norm(block.norm2)?;
-            matmul(&block.gate_up, xb, n, gate_up, false)?;
-            match precision {
-                Precision::Bf16 => gpu.launch(
-                    k.swiglu_bf16,
-                    [n, inner.div_ceil(SWIGLU_COLUMNS)],
-                    &[
-                        Arg::Ptr(gate_up),
-                        Arg::Ptr(gated),
-                        Arg::Int(inner),
-                        Arg::Int(inner / TILE),
-                    ],
-                )?,
-                Precision::F32 => gpu.launch(
-                    k.swiglu,
-                    [n, 1],
-                    &[Arg::Ptr(gate_up), Arg::Ptr(gated), Arg::Int(inner)],
-                )?,
+            match &block.mlp {
+                Mlp::Gated { gate_up: w, down } => {
+                    matmul(w, xb, n, gate_up, false)?;
+                    match precision {
+                        Precision::Bf16 => gpu.launch(
+                            k.swiglu_bf16,
+                            [n, inner.div_ceil(SWIGLU_COLUMNS)],
+                            &[
+                                Arg::Ptr(gate_up),
+                                Arg::Ptr(gated),
+                                Arg::Int(inner),
+                                Arg::Int(inner / TILE),
+                            ],
+                        )?,
+                        Precision::F32 => gpu.launch(
+                            k.swiglu,
+                            [n, 1],
+                            &[Arg::Ptr(gate_up), Arg::Ptr(gated), Arg::Int(inner)],
+                        )?,
+                    }
+                    matmul(down, gated, n, x, true)?;
+                }
+                Mlp::Plain {
+                    fc1,
+                    fc2,
+                    activation,
+                } => {
+                    // `gate_up` has room for the first matrix's output, `[n, inner]`.
+                    matmul(fc1, xb, n, gate_up, false)?;
+                    activate(gate_up, n * inner, *activation)?;
+                    let input = match precision {
+                        Precision::Bf16 => {
+                            tiles(gate_up, n, inner, gated)?;
+                            gated
+                        }
+                        Precision::F32 => gate_up,
+                    };
+                    matmul(fc2, input, n, x, true)?;
+                }
             }
-            matmul(&block.down, gated, n, x, true)?;
-        }
-
-        // Each block of patches becomes one token: normalized row-major in both precisions,
-        // since `[n, d]` only reads as `[tokens, merged]` that way.
-        gpu.launch(
-            k.rmsnorm,
-            [n, 1],
-            &[
-                Arg::Ptr(x),
-                Arg::Ptr(normed),
-                Arg::Ptr(tower.merger_norm),
-                Arg::Int(d),
-                Arg::Float(EPS),
-                Arg::Ptr(Pointer::NULL),
-            ],
-        )?;
-        if precision == Precision::Bf16 {
-            tiles(normed, tokens, merged, m_input)?;
-        }
-        matmul(&tower.fc1, m_input, tokens, hidden, false)?;
-        let count = tokens * merged;
-        gpu.launch_blocks(
-            k.gelu_erf,
-            [count.div_ceil(256), 1],
-            256,
-            &[Arg::Ptr(hidden), Arg::Int(count)],
-        )?;
-        let fc2_input = match precision {
-            Precision::Bf16 => {
-                tiles(hidden, tokens, merged, m_input)?;
-                m_input
+            if let Some(j) = c.deepstack_visual_indexes.iter().position(|&i| i == l) {
+                merge(&tower.deepstack[j], outs[1 + j])?;
             }
-            Precision::F32 => hidden,
-        };
-        matmul(&tower.fc2, fc2_input, tokens, out, false)?;
-        let mut host = vec![0.0f32; tokens * out_dim];
-        gpu.read(out, &mut host)?;
+        }
+        merge(&tower.merger, outs[0])?;
+        let mut host = vec![vec![0.0f32; tokens * out_dim]; outs.len()];
+        for (out, values) in outs.iter().zip(&mut host) {
+            gpu.read(*out, values)?;
+        }
         gpu.wait()?;
         drop(b);
-        Ok(unorder(&order, &host))
+        let mut joined = Vec::with_capacity(tokens * out_dim * host.len());
+        for t in 0..tokens {
+            for values in &host {
+                joined.extend_from_slice(&values[t * out_dim..(t + 1) * out_dim]);
+            }
+        }
+        Ok(unorder(&order, &joined))
     }
 }

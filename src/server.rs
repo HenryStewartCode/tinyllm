@@ -12,6 +12,7 @@ use crate::reasoning::{Piece, ReasoningFormat, ReasoningParser};
 use crate::sampler::SamplingParams;
 use crate::tokenizer::Tokenizer;
 use crate::tools::{self, ToolFormat, ToolOptions, ToolOutput, ToolParser, ToolReading};
+use crate::vision::Media;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -1205,7 +1206,7 @@ fn prepare_chat(app: &App, request: &ChatRequest) -> Result<ChatPrompt, ApiError
     }
     // Some templates only understand plain strings, so a text-only list of parts is joined.
     let mut messages: Vec<Value> = request.messages.iter().map(flatten_content).collect();
-    let sources = take_images(&mut messages)?;
+    let sources = take_media(&mut messages)?;
     let images = match (&app.server.images, sources.is_empty()) {
         (_, true) => None,
         (Some(images), false) => Some(images),
@@ -1249,26 +1250,42 @@ fn prepare_chat(app: &App, request: &ChatRequest) -> Result<ChatPrompt, ApiError
             None => (tokens, None),
             Some(images) => {
                 let invalid = |err: anyhow::Error| ApiError::invalid(format!("{err:#}"));
-                let pictures = (sources.iter().enumerate())
-                    .map(|(i, source)| {
-                        let patches = match app.server.fetch_images && crate::vision::is_url(source)
-                        {
-                            // On a worker thread that may block (`prepare`).
-                            true => tokio::task::block_in_place(|| {
-                                tokio::runtime::Handle::current()
-                                    .block_on(fetch::fetch(source.trim()))
-                            })
-                            .and_then(|bytes| images.prepare_bytes(&bytes)),
-                            false => images.prepare(source),
+                // An image's bytes: fetched, on a worker thread that may block (`prepare`), if
+                // it's a URL the server was told to fetch.
+                let bytes =
+                    |source: &str| match app.server.fetch_images && crate::vision::is_url(source) {
+                        true => tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(fetch::fetch(source.trim()))
+                        }),
+                        false => crate::vision::image_bytes(source),
+                    };
+                let mut counts = [0, 0];
+                let pictures = sources
+                    .iter()
+                    .map(|media| {
+                        let (patches, what) = match media {
+                            Media::Image(source) => {
+                                counts[0] += 1;
+                                let patches = bytes(source).and_then(|b| images.prepare_bytes(&b));
+                                (patches, format!("image {}", counts[0]))
+                            }
+                            Media::Video { frames, fps } => {
+                                counts[1] += 1;
+                                let patches = (frames.iter().enumerate())
+                                    .map(|(i, frame)| {
+                                        bytes(frame).with_context(|| format!("frame {}", i + 1))
+                                    })
+                                    .collect::<anyhow::Result<Vec<_>>>()
+                                    .and_then(|frames| images.prepare_video(&frames, *fps));
+                                (patches, format!("video {}", counts[1]))
+                            }
                         };
-                        patches
-                            .with_context(|| format!("image {}", i + 1))
-                            .map_err(invalid)
+                        patches.with_context(|| what).map_err(invalid)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let timestamp = |text: &str| app.server.tokenizer.encode(text, false);
                 let (tokens, multimodal) =
-                    Multimodal::expand(&tokens, images.image_token, pictures, images.merge)
-                        .map_err(invalid)?;
+                    Multimodal::expand(&tokens, images, pictures, &timestamp).map_err(invalid)?;
                 (tokens, Some(Arc::new(multimodal)))
             }
         };
@@ -1393,34 +1410,91 @@ fn openai_message(app: &App, reply: &Reply, tool_format: Option<ToolFormat>) -> 
     message
 }
 
-/// Take the images out of a conversation, leaving the `{"type": "image"}` parts chat templates
-/// look for in their place, and return each one's data URL (or base64), in order. Images come
-/// as OpenAI's `image_url` parts, or as `image` parts (with the image as `image`, `url` or
-/// `base64`) like transformers' and Qwen's own.
-fn take_images(messages: &mut [Value]) -> Result<Vec<String>, ApiError> {
-    let mut sources = Vec::new();
+/// Take the images and videos out of a conversation, leaving the `{"type": "image"}` and
+/// `{"type": "video"}` parts chat templates look for in their place, and return them in order.
+/// Images come as OpenAI's `image_url` parts, or as `image` parts (with the image as `image`,
+/// `url` or `base64`) like transformers' and Qwen's own; videos as lists of frames (see
+/// [`video_part`]).
+fn take_media(messages: &mut [Value]) -> Result<Vec<Media>, ApiError> {
+    let mut media = Vec::new();
     for message in messages {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         for part in parts {
-            let source = match part["type"].as_str() {
+            match part["type"].as_str() {
                 Some("image_url") => {
-                    (part["image_url"]["url"].as_str()).or(part["image_url"].as_str())
+                    let source = (part["image_url"]["url"].as_str())
+                        .or(part["image_url"].as_str())
+                        .ok_or_else(|| {
+                            ApiError::invalid("an image_url part needs its image, as image_url.url")
+                        })?;
+                    media.push(Media::Image(source.to_string()));
+                    *part = json!({ "type": "image" });
                 }
-                Some("image") => ["image", "url", "base64"]
-                    .iter()
-                    .find_map(|key| part[key].as_str()),
-                _ => continue,
-            };
-            let source = source.ok_or_else(|| {
-                ApiError::invalid("an image_url part needs its image, as image_url.url")
-            })?;
-            sources.push(source.to_string());
-            *part = json!({ "type": "image" });
+                Some("image") => {
+                    let source = ["image", "url", "base64"]
+                        .iter()
+                        .find_map(|key| part[key].as_str())
+                        .ok_or_else(|| ApiError::invalid("an image part needs its image"))?;
+                    media.push(Media::Image(source.to_string()));
+                    *part = json!({ "type": "image" });
+                }
+                Some("video_url" | "video") => {
+                    media.push(video_part(part)?);
+                    *part = json!({ "type": "video" });
+                }
+                _ => {}
+            }
         }
     }
-    Ok(sources)
+    Ok(media)
+}
+
+/// A video part's frames: `{"type": "video", "video": [FRAME, ...]}` (Qwen's own form) or
+/// `{"type": "video_url", "video_url": {"url": [FRAME, ...]}}`, each frame like an image (a data
+/// URL, or a URL the server fetches with `--fetch-images`), with `fps` beside the frames or in
+/// the part saying how many frames a second they were taken at.
+fn video_part(part: &Value) -> Result<Media, ApiError> {
+    let inner = match part["type"].as_str() {
+        Some("video_url") => &part["video_url"],
+        _ => &part["video"],
+    };
+    let list = match inner {
+        Value::Object(_) => &inner["url"],
+        _ => inner,
+    };
+    let frames: Vec<String> = match list {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(s) => Some(s.clone()),
+                // `{"url": ...}` or `{"image_url": {"url": ...}}` for a frame.
+                _ => (item["url"].as_str())
+                    .or(item["image_url"]["url"].as_str())
+                    .or(item["image_url"].as_str())
+                    .map(str::to_string),
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| ApiError::invalid("each frame of a video must be an image's URL"))?,
+        // A single image is a one-frame video; a video file fails when it's read.
+        Value::String(s) => vec![s.clone()],
+        _ => {
+            return Err(ApiError::invalid(
+                "a video part needs its frames: {\"type\": \"video\", \"video\": [FRAME, ...]}",
+            ));
+        }
+    };
+    if frames.is_empty() {
+        return Err(ApiError::invalid("a video needs at least one frame"));
+    }
+    let fps = (inner["fps"].as_f64())
+        .or(part["fps"].as_f64())
+        .unwrap_or(crate::vision::DEFAULT_FPS);
+    if !(fps > 0.0 && fps.is_finite()) {
+        return Err(ApiError::invalid("a video's fps must be a positive number"));
+    }
+    Ok(Media::Video { frames, fps })
 }
 
 /// Replace a `content` list of `{"type": "text", "text": ...}` parts with one string.
@@ -1965,13 +2039,78 @@ async fn rerank_pairs(
     Ok(request.response(&app.name, &texts, scored, tokens))
 }
 
-/// Serve a cross-encoder until Ctrl-C: `/v1/rerank` and `/rerank`, and what clients ask a
-/// server about itself.
+/// `/v1/embeddings` for an encoder embedding model: each text on its own (see
+/// [`crate::encoder::Reranker::embed`]).
+async fn encoder_embeddings(
+    State(app): State<Arc<RerankerApp>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let request: EmbeddingRequest = parse_body(&body)?;
+    let texts = match &request.input {
+        EmbeddingInput::Text(text) => vec![text.clone()],
+        EmbeddingInput::Texts(texts) => texts.clone(),
+        EmbeddingInput::Tokens(_) | EmbeddingInput::TokenLists(_) => {
+            return Err(ApiError::invalid("this model embeds text, not token ids"));
+        }
+    };
+    if texts.is_empty() {
+        return Err(ApiError::invalid("input must not be empty"));
+    }
+    let base64_output = match request.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(other) => {
+            return Err(ApiError::invalid(format!(
+                "unknown encoding_format '{other}'"
+            )));
+        }
+    };
+    if request.dimensions.is_some() {
+        return Err(ApiError::invalid("this model's vectors can't be shortened"));
+    }
+    let (vectors, tokens) = tokio::task::block_in_place(|| {
+        let model = app.reranker.lock().expect("not poisoned");
+        let mut tokens = 0;
+        let vectors: Vec<Vec<f32>> = (texts.iter())
+            .map(|text| {
+                let (vector, count) = model.embed(text);
+                tokens += count;
+                vector
+            })
+            .collect();
+        (vectors, tokens)
+    });
+    let data: Vec<Value> = (vectors.iter().enumerate())
+        .map(|(index, vector)| {
+            let embedding = match base64_output {
+                true => {
+                    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    Value::String(base64(&bytes))
+                }
+                false => json!(vector),
+            };
+            json!({ "object": "embedding", "index": index, "embedding": embedding })
+        })
+        .collect();
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "object": "list",
+            "data": data,
+            "model": app.name,
+            "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
+        }),
+    ))
+}
+
+/// Serve an encoder until Ctrl-C: a cross-encoder at `/v1/rerank` and `/rerank`, or an
+/// embedding model at `/v1/embeddings`, and what clients ask a server about itself.
 pub fn serve_reranker(
     reranker: crate::encoder::Reranker,
     name: String,
     address: &str,
 ) -> Result<()> {
+    let embeds = reranker.embeds();
     let app = Arc::new(RerankerApp {
         reranker: Mutex::new(reranker),
         name,
@@ -1990,9 +2129,13 @@ pub fn serve_reranker(
             &json!({ "model_path": app.name, "is_generation": false }),
         )
     };
-    let router = Router::new()
-        .route("/v1/rerank", post(rerank_pairs))
-        .route("/rerank", post(rerank_pairs))
+    let router = match embeds {
+        true => Router::new().route("/v1/embeddings", post(encoder_embeddings)),
+        false => Router::new()
+            .route("/v1/rerank", post(rerank_pairs))
+            .route("/rerank", post(rerank_pairs)),
+    };
+    let router = router
         .route("/v1/models", get(models))
         .route("/get_model_info", get(info))
         .route("/", get(|| async { "tinyllm is running" }))
@@ -2008,7 +2151,12 @@ pub fn serve_reranker(
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .with_context(|| format!("couldn't listen on {address}"))?;
-        eprintln!("Serving /v1/rerank on http://{address}");
+        let path = if embeds {
+            "/v1/embeddings"
+        } else {
+            "/v1/rerank"
+        };
+        eprintln!("Serving {path} on http://{address}");
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

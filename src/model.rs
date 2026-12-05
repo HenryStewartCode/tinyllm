@@ -553,6 +553,8 @@ struct Layer {
     sinks: Option<Vec<f32>>,
     /// DeepSeek's latent attention, which replaces `q_proj`, `k_proj` and `v_proj` (left empty).
     latent: Option<Box<Latent>>,
+    /// A Mamba layer (Jamba's), which replaces attention (its matrices left empty).
+    mamba: Option<Box<crate::mamba::Mamba>>,
     o_proj: Linear,
     /// Normalizes what attention adds to the residual stream, if the model does that.
     norm_after_attn: Option<Vec<f32>>,
@@ -624,16 +626,10 @@ struct Latent {
 
 /// The position each of a row's `half` RoPE frequencies turns with: its place in its sequence,
 /// or, with multimodal RoPE, the frequencies' share of its time, height and width positions.
-pub fn rope_positions(row: &Row, mrope: Option<[usize; 3]>, half: usize) -> Vec<f32> {
+pub fn rope_positions(row: &Row, mrope: Option<crate::config::Mrope>, half: usize) -> Vec<f32> {
     let plain = (row.slots.len() - 1) as f32;
     match (row.position, mrope) {
-        (Some(p), Some([t, h, _])) => (0..half)
-            .map(|i| match i {
-                _ if i < t => p[0] as f32,
-                _ if i < t + h => p[1] as f32,
-                _ => p[2] as f32,
-            })
-            .collect(),
+        (Some(p), Some(mrope)) => (0..half).map(|i| p[mrope.axis(i)] as f32).collect(),
         (Some(p), None) => vec![p[0] as f32; half],
         (None, _) => vec![plain; half],
     }
@@ -891,19 +887,34 @@ impl Model {
                 .collect::<Vec<_>>(),
         );
         let residual = architecture.residual_scale;
+        let jamba = config.model_type == "jamba";
         let load_layer = |i: usize| -> Result<Layer> {
             let p = format!("model.layers.{i}");
             let attn = format!("{p}.self_attn");
             let shape = architecture.layers[i];
+            // Jamba calls the MLP `feed_forward`.
+            let mlp = match jamba {
+                true => "feed_forward",
+                false => "mlp",
+            };
             let dense = |name: &str| match shape.sparse {
                 true => Ok(None),
-                false => Linear::load(&st, &format!("{p}.mlp.{name}"), hidden_dim, dim).map(Some),
+                false => Linear::load(&st, &format!("{p}.{mlp}.{name}"), hidden_dim, dim).map(Some),
             };
             let empty = || Linear {
                 weight: Matrix::from_rows(&[], 0, dim),
                 bias: None,
             };
             let (q_proj, k_proj, v_proj, gate_proj, up_proj) = if latent.is_some() {
+                (
+                    empty(),
+                    empty(),
+                    empty(),
+                    dense("gate_proj")?,
+                    dense("up_proj")?,
+                )
+            } else if shape.mamba {
+                // A Mamba layer has no attention.
                 (
                     empty(),
                     empty(),
@@ -969,12 +980,12 @@ impl Model {
                     )?),
                 )
             } else {
-                // Elsewhere this name means the norm in front of the MLP.
-                (
-                    None,
-                    load_norm(&format!("{p}.post_attention_layernorm.weight"), dim)?,
-                    None,
-                )
+                // Elsewhere this name means the norm in front of the MLP (Jamba's has its own).
+                let name = match jamba {
+                    true => "pre_ff_layernorm",
+                    false => "post_attention_layernorm",
+                };
+                (None, load_norm(&format!("{p}.{name}.weight"), dim)?, None)
             };
             let sinks = match architecture.attention_sinks {
                 true => Some(st.load(&format!("{attn}.sinks"), &[n_heads])?),
@@ -1017,21 +1028,37 @@ impl Model {
                     }))
                 }
             };
+            let (o_proj, mamba) = match (shape.mamba, architecture.mamba) {
+                (true, Some(mamba)) => (
+                    empty(),
+                    Some(Box::new(crate::mamba::Mamba::load(
+                        &st,
+                        &format!("{p}.mamba"),
+                        dim,
+                        mamba,
+                    )?)),
+                ),
+                _ => (
+                    Linear::load_scaled(
+                        &st,
+                        &format!("{attn}.o_proj"),
+                        dim,
+                        n_heads * head_v,
+                        residual,
+                    )?,
+                    None,
+                ),
+            };
             Ok(Layer {
                 sinks,
                 latent,
+                mamba,
                 attn_norm: load_norm(&format!("{p}.input_layernorm.weight"), dim)?,
                 q_proj,
                 k_proj,
                 v_proj,
                 head_norms,
-                o_proj: Linear::load_scaled(
-                    &st,
-                    &format!("{attn}.o_proj"),
-                    dim,
-                    n_heads * head_v,
-                    residual,
-                )?,
+                o_proj,
                 norm_after_attn,
                 mlp_norm,
                 feed_forward: match (shape.sparse, &architecture.experts) {
@@ -1041,7 +1068,7 @@ impl Model {
                         up_proj: up_proj.context("a dense layer needs up_proj")?,
                         down_proj: Linear::load_scaled(
                             &st,
-                            &format!("{p}.mlp.down_proj"),
+                            &format!("{p}.{mlp}.down_proj"),
                             dim,
                             hidden_dim,
                             residual,
@@ -1065,7 +1092,10 @@ impl Model {
             .collect::<Result<Vec<_>>>()?;
 
         let embed_tokens = Linear::load(&st, "model.embed_tokens", vocab_size, dim)?;
-        let norm = load_norm("model.norm.weight", dim)?;
+        let norm = match jamba {
+            true => load_norm("model.final_layernorm.weight", dim)?,
+            false => load_norm("model.norm.weight", dim)?,
+        };
         // An EAGLE head scores its own, smaller, vocabulary.
         let out_rows = architecture.eagle3.map_or(vocab_size, |e| e.draft_vocab);
         let lm_head = match st.contains("lm_head.weight") {
@@ -1219,6 +1249,7 @@ impl Model {
                 .iter()
                 .map(|lin| lin.num_params())
                 .sum::<usize>()
+                + l.mamba.as_ref().map_or(0, |mamba| mamba.num_params())
                 + l.latent.as_ref().map_or(0, |latent| {
                     latent.q.num_params()
                         + latent.kv_a.num_params()
@@ -1420,6 +1451,11 @@ impl Model {
     ///
     /// Rows from one sequence must be in order and consecutive positions; a row can see every
     /// earlier token of its sequence but nothing after it. Logits land in `ws`.
+    /// Whether the model has Mamba layers (see [`crate::backend::Backend::recurrent`]).
+    pub fn recurrent(&self) -> bool {
+        self.architecture.mamba.is_some()
+    }
+
     pub fn forward(&self, rows: &[Row], kv: &mut KvPool, ws: &mut Workspace) {
         let batch = rows.len();
         let (dim, head_dim, eps) = (self.dim, self.head_dim, self.config.rms_norm_eps);
@@ -1429,6 +1465,9 @@ impl Model {
         let half = self.rope_dim / 2;
         let pool = &ws.pool;
 
+        if self.architecture.mamba.is_some() {
+            kv.recurrent.begin(rows);
+        }
         let tables = self.architecture.rope_tables.len();
         ws.x.resize(batch * dim, 0.0);
         ws.xb.resize(batch * dim, 0.0);
@@ -1445,7 +1484,8 @@ impl Model {
         for (r, row) in rows.iter().enumerate() {
             let embedding = &mut ws.x[r * dim..(r + 1) * dim];
             if let Some(given) = row.embedding {
-                embedding.copy_from_slice(given);
+                // Any DeepStack features after the embedding are added after the first layers.
+                embedding.copy_from_slice(&given[..dim]);
             } else {
                 let t = row.token as usize;
                 assert!(
@@ -1513,78 +1553,92 @@ impl Model {
                     &ws.xb
                 }
             };
-            let table = layer.rope_table * batch * half..(layer.rope_table + 1) * batch * half;
-            if let Some(latent) = &layer.latent {
-                self.latent_qkv(
+            if let Some(mamba) = &layer.mamba {
+                mamba.forward(
                     pool,
-                    latent,
+                    rows,
                     &ws.xb,
-                    (&ws.cos[table.clone()], &ws.sin[table.clone()]),
-                    (&mut ws.q, &mut ws.k, &mut ws.v),
+                    &mut ws.xc,
                     &mut ws.scratch,
-                    &mut ws.latent,
-                    batch,
+                    &mut kv.recurrent,
+                    l,
+                    eps,
                 );
+                add_rows(pool, &mut ws.x, &ws.xc, dim);
             } else {
-                layer
-                    .q_proj
-                    .forward(pool, &mut ws.q, &mut ws.scratch, attn_input);
-                layer
-                    .k_proj
-                    .forward(pool, &mut ws.k, &mut ws.scratch, attn_input);
-                layer
-                    .v_proj
-                    .forward(pool, &mut ws.v, &mut ws.scratch, attn_input);
-                if !self.adapters.is_empty() {
-                    for (module, out) in [
-                        (Module::Q, &mut ws.q),
-                        (Module::K, &mut ws.k),
-                        (Module::V, &mut ws.v),
-                    ] {
-                        self.add_lora(pool, l, module, rows, &ws.xb, out, &mut ws.lora);
+                let table = layer.rope_table * batch * half..(layer.rope_table + 1) * batch * half;
+                if let Some(latent) = &layer.latent {
+                    self.latent_qkv(
+                        pool,
+                        latent,
+                        &ws.xb,
+                        (&ws.cos[table.clone()], &ws.sin[table.clone()]),
+                        (&mut ws.q, &mut ws.k, &mut ws.v),
+                        &mut ws.scratch,
+                        &mut ws.latent,
+                        batch,
+                    );
+                } else {
+                    layer
+                        .q_proj
+                        .forward(pool, &mut ws.q, &mut ws.scratch, attn_input);
+                    layer
+                        .k_proj
+                        .forward(pool, &mut ws.k, &mut ws.scratch, attn_input);
+                    layer
+                        .v_proj
+                        .forward(pool, &mut ws.v, &mut ws.scratch, attn_input);
+                    if !self.adapters.is_empty() {
+                        for (module, out) in [
+                            (Module::Q, &mut ws.q),
+                            (Module::K, &mut ws.k),
+                            (Module::V, &mut ws.v),
+                        ] {
+                            self.add_lora(pool, l, module, rows, &ws.xb, out, &mut ws.lora);
+                        }
                     }
+                    if let Some((q_norm, k_norm)) = &layer.head_norms {
+                        rmsnorm_heads(pool, &mut ws.q, q_norm, eps);
+                        rmsnorm_heads(pool, &mut ws.k, k_norm, eps);
+                    }
+                    let (cos, sin) = (&ws.cos[table.clone()], &ws.sin[table]);
+                    rope(pool, &mut ws.q, q_dim, head_dim, cos, sin);
+                    rope(pool, &mut ws.k, kv_dim, head_dim, cos, sin);
                 }
-                if let Some((q_norm, k_norm)) = &layer.head_norms {
-                    rmsnorm_heads(pool, &mut ws.q, q_norm, eps);
-                    rmsnorm_heads(pool, &mut ws.k, k_norm, eps);
+                // Keys and values have to be in place before attention, because later rows of a
+                // sequence attend to earlier rows in the same batch.
+                for (r, row) in rows.iter().enumerate() {
+                    let slot = *row.slots.last().expect("a row needs a KV slot") as usize;
+                    kv.k[l][slot * kv_dim..(slot + 1) * kv_dim]
+                        .copy_from_slice(&ws.k[r * kv_dim..(r + 1) * kv_dim]);
+                    kv.v[l][slot * v_dim..(slot + 1) * v_dim]
+                        .copy_from_slice(&ws.v[r * v_dim..(r + 1) * v_dim]);
                 }
-                let (cos, sin) = (&ws.cos[table.clone()], &ws.sin[table]);
-                rope(pool, &mut ws.q, q_dim, head_dim, cos, sin);
-                rope(pool, &mut ws.k, kv_dim, head_dim, cos, sin);
-            }
-            // Keys and values have to be in place before attention, because later rows of a
-            // sequence attend to earlier rows in the same batch.
-            for (r, row) in rows.iter().enumerate() {
-                let slot = *row.slots.last().expect("a row needs a KV slot") as usize;
-                kv.k[l][slot * kv_dim..(slot + 1) * kv_dim]
-                    .copy_from_slice(&ws.k[r * kv_dim..(r + 1) * kv_dim]);
-                kv.v[l][slot * v_dim..(slot + 1) * v_dim]
-                    .copy_from_slice(&ws.v[r * v_dim..(r + 1) * v_dim]);
-            }
-            self.attention(
-                pool,
-                &mut ws.attn_out,
-                &ws.q,
-                rows,
-                (&kv.k[l], &kv.v[l]),
-                layer.window,
-                layer.sinks.as_deref(),
-            );
-            layer
-                .o_proj
-                .forward(pool, &mut ws.xb, &mut ws.scratch, &ws.attn_out);
-            if !self.adapters.is_empty() {
-                let (attn_out, out) = (&ws.attn_out, &mut ws.xb);
-                self.add_lora(pool, l, Module::O, rows, attn_out, out, &mut ws.lora);
-            }
-            let added = match &layer.norm_after_attn {
-                Some(norm) => {
-                    rmsnorm(pool, &mut ws.xc, &ws.xb, norm, eps);
-                    &ws.xc
+                self.attention(
+                    pool,
+                    &mut ws.attn_out,
+                    &ws.q,
+                    rows,
+                    (&kv.k[l], &kv.v[l]),
+                    layer.window,
+                    layer.sinks.as_deref(),
+                );
+                layer
+                    .o_proj
+                    .forward(pool, &mut ws.xb, &mut ws.scratch, &ws.attn_out);
+                if !self.adapters.is_empty() {
+                    let (attn_out, out) = (&ws.attn_out, &mut ws.xb);
+                    self.add_lora(pool, l, Module::O, rows, attn_out, out, &mut ws.lora);
                 }
-                None => &ws.xb,
-            };
-            add_rows(pool, &mut ws.x, added, dim);
+                let added = match &layer.norm_after_attn {
+                    Some(norm) => {
+                        rmsnorm(pool, &mut ws.xc, &ws.xb, norm, eps);
+                        &ws.xc
+                    }
+                    None => &ws.xb,
+                };
+                add_rows(pool, &mut ws.x, added, dim);
+            }
 
             // MLP block: process each token on its own.
             rmsnorm(pool, &mut ws.xb, &ws.x, &layer.mlp_norm, eps);
@@ -1639,6 +1693,18 @@ impl Model {
                 None => &ws.xb,
             };
             add_rows(pool, &mut ws.x, added, dim);
+            // Qwen3-VL's DeepStack: an image's tokens carry a feature for each of the first few
+            // layers, after their embedding, which joins the residual stream after that layer.
+            for (r, row) in rows.iter().enumerate() {
+                if let Some(feature) = row
+                    .embedding
+                    .and_then(|e| e.get((l + 1) * dim..(l + 2) * dim))
+                {
+                    for (x, &f) in ws.x[r * dim..(r + 1) * dim].iter_mut().zip(feature) {
+                        *x += f;
+                    }
+                }
+            }
             if let Some(k) = ws.capture.iter().position(|&c| c == l) {
                 for r in 0..batch {
                     let at = (r * captured + k) * dim;

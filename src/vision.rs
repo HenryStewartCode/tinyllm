@@ -11,7 +11,7 @@
 //! model, which reads it in place of a placeholder token, at a 3D position (see
 //! [`crate::config::Architecture::mrope`]).
 
-use crate::config::VisionConfig;
+use crate::config::{VisionConfig, VisionKind};
 use crate::model::Linear;
 use crate::ops::{add_rows, rmsnorm, rope, swiglu, with_scratch};
 use crate::pool::Pool;
@@ -37,7 +37,27 @@ impl Preprocessor {
         let path = dir.join("preprocessor_config.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let json: Value = serde_json::from_str(&text)?;
+        Self::from_json(&serde_json::from_str(&text)?)
+    }
+
+    /// How videos are prepared: from `video_preprocessor_config.json` if the model has one,
+    /// otherwise as for pictures but with the pixel limits transformers' video processors
+    /// default to.
+    pub fn load_video(dir: &Path, kind: VisionKind) -> Result<Self> {
+        let path = dir.join("video_preprocessor_config.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return Self::from_json(&serde_json::from_str(&text)?);
+        }
+        let mut video = Self::load(dir)?;
+        let block = video.patch_size * video.merge_size;
+        (video.min_pixels, video.max_pixels) = match kind {
+            VisionKind::Qwen3 => (128 * block * block, 768 * block * block),
+            _ => (128 * block * block, 768 * block * block),
+        };
+        Ok(video)
+    }
+
+    fn from_json(json: &Value) -> Result<Self> {
         let number = |key: &str, default: usize| json[key].as_u64().map_or(default, |v| v as usize);
         let triple = |key: &str, default: [f32; 3]| -> [f32; 3] {
             match json[key].as_array() {
@@ -86,29 +106,44 @@ impl Preprocessor {
         Ok(self.patchify(picture))
     }
 
-    /// Normalize an image whose sides are whole numbers of blocks, and lay out its patches:
-    /// blocks of `merge_size` × `merge_size` patches in rows, each block's patches in rows, each
-    /// patch's values by channel, then frame (repeated), then pixel row and column.
+    /// Normalize an image whose sides are whole numbers of blocks, and lay out its patches.
     fn patchify(&self, picture: &Picture) -> Patches {
+        let frames = vec![picture; self.temporal_patch_size];
+        self.patchify_frames(&frames)
+    }
+
+    /// Lay out the patches of frames of the same size (a whole number of blocks on each side,
+    /// and of `temporal_patch_size` frames): `temporal_patch_size` frames at a time, blocks of
+    /// `merge_size` × `merge_size` patches in rows, each block's patches in rows, each patch's
+    /// values by channel, then frame, then pixel row and column.
+    fn patchify_frames(&self, frames: &[&Picture]) -> Patches {
         let (p, m, t) = (self.patch_size, self.merge_size, self.temporal_patch_size);
-        let (grid_h, grid_w) = (picture.height / p, picture.width / p);
-        let width = picture.width;
-        let value = |row: usize, col: usize, channel: usize| -> f32 {
-            let byte = picture.rgb[(row * width + col) * 3 + channel];
+        let (height, width) = (frames[0].height, frames[0].width);
+        let (grid_h, grid_w) = (height / p, width / p);
+        let value = |frame: &Picture, row: usize, col: usize, channel: usize| -> f32 {
+            let byte = frame.rgb[(row * width + col) * 3 + channel];
             (byte as f32 / 255.0 - self.mean[channel]) / self.std[channel]
         };
         let patch_len = 3 * t * p * p;
-        let mut values = Vec::with_capacity(grid_h * grid_w * patch_len);
-        for block_row in 0..grid_h / m {
-            for block_col in 0..grid_w / m {
-                for inner_row in 0..m {
-                    for inner_col in 0..m {
-                        let (row, col) = (block_row * m + inner_row, block_col * m + inner_col);
-                        for channel in 0..3 {
-                            for _ in 0..t {
-                                for y in 0..p {
-                                    for x in 0..p {
-                                        values.push(value(row * p + y, col * p + x, channel));
+        let grid_t = frames.len() / t;
+        let mut values = Vec::with_capacity(grid_t * grid_h * grid_w * patch_len);
+        for group in frames.chunks(t) {
+            for block_row in 0..grid_h / m {
+                for block_col in 0..grid_w / m {
+                    for inner_row in 0..m {
+                        for inner_col in 0..m {
+                            let (row, col) = (block_row * m + inner_row, block_col * m + inner_col);
+                            for channel in 0..3 {
+                                for frame in group {
+                                    for y in 0..p {
+                                        for x in 0..p {
+                                            values.push(value(
+                                                frame,
+                                                row * p + y,
+                                                col * p + x,
+                                                channel,
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -117,23 +152,82 @@ impl Preprocessor {
                 }
             }
         }
-        let grid = [1, grid_h, grid_w];
-        let hash = fnv1a(
-            (grid.iter().map(|&g| g as u32))
-                .chain(values.iter().map(|v| v.to_bits()))
-                .flat_map(u32::to_le_bytes),
-        );
-        Patches { values, grid, hash }
+        Patches::new(values, [grid_t, grid_h, grid_w])
+    }
+
+    /// Turn a video, given as its frames, into patches: every frame resized to the size the
+    /// first one's resizes to (counting all the frames against the pixel limit, for Qwen3-VL, as
+    /// its processor does), the last repeated to make a whole number of `temporal_patch_size`.
+    /// `fps` is how many frames a second they were taken at.
+    pub fn prepare_video(&self, frames: &[Picture], fps: f64, kind: VisionKind) -> Result<Patches> {
+        ensure!(!frames.is_empty(), "a video needs at least one frame");
+        ensure!(fps > 0.0, "a video's fps must be positive");
+        let t = self.temporal_patch_size;
+        let padded = frames.len().div_ceil(t) * t;
+        let factor = self.patch_size * self.merge_size;
+        let (height, width) = (frames[0].height, frames[0].width);
+        let (height, width) = match kind {
+            VisionKind::Qwen3 => smart_resize_frames(
+                padded,
+                height,
+                width,
+                factor,
+                self.min_pixels,
+                self.max_pixels,
+            )?,
+            _ => smart_resize(height, width, factor, self.min_pixels, self.max_pixels)?,
+        };
+        let resized: Vec<Picture> = (frames.iter())
+            .map(
+                |frame| match (frame.height, frame.width) == (height, width) {
+                    true => frame.clone(),
+                    false => resize(frame, width, height),
+                },
+            )
+            .collect();
+        let mut all: Vec<&Picture> = resized.iter().collect();
+        all.resize(padded, &resized[resized.len() - 1]);
+        let mut patches = self.patchify_frames(&all);
+        // Each group's time: the middle of its first and last frames'.
+        // In 64 bits, as the processors work them out, since they're printed for Qwen3-VL.
+        let time = |i: usize| i.min(frames.len() - 1) as f64 / fps;
+        patches.video = Some(Video {
+            seconds_per_patch: (t as f64 / fps) as f32,
+            times: (0..padded / t)
+                .map(|g| (time(g * t) + time(g * t + t - 1)) / 2.0)
+                .collect(),
+        });
+        Ok(patches)
     }
 }
 
-/// What a server needs to take images with a prompt: how to prepare them, and the token a chat
-/// template puts where each one goes.
+/// A picture or a video in a request, as it was sent.
+#[derive(Clone, Debug)]
+pub enum Media {
+    /// A data URL, bare base64, or (with `--fetch-images`) a URL.
+    Image(String),
+    /// A video as a list of frames, each like an image, taken at `fps` frames a second.
+    Video { frames: Vec<String>, fps: f64 },
+}
+
+/// How many frames a second a video's frames are taken to be, when a request doesn't say: the
+/// rate the Qwen VL models' processors sample videos at.
+pub const DEFAULT_FPS: f64 = 2.0;
+
+/// What a server needs to take images and videos with a prompt: how to prepare them, and the
+/// tokens a chat template puts where each one goes.
 pub struct ImageInput {
     pub preprocessor: Preprocessor,
+    pub video: Preprocessor,
+    pub kind: VisionKind,
     pub image_token: u32,
+    pub video_token: Option<u32>,
+    pub vision_start: Option<u32>,
+    pub vision_end: Option<u32>,
     /// How many patches a side of each of the language model's image tokens covers.
     pub merge: usize,
+    /// Qwen2.5-VL: how far apart in time position two frames a second apart are.
+    pub tokens_per_second: f32,
 }
 
 impl ImageInput {
@@ -144,10 +238,16 @@ impl ImageInput {
         };
         Ok(Some(Self {
             preprocessor: Preprocessor::load(dir)?,
+            video: Preprocessor::load_video(dir, vision.kind)?,
+            kind: vision.kind,
             image_token: config
                 .image_token_id
                 .context("config.json has no image_token_id")?,
+            video_token: config.video_token_id,
+            vision_start: config.vision_start_token_id,
+            vision_end: config.vision_end_token_id,
             merge: vision.spatial_merge_size,
+            tokens_per_second: vision.tokens_per_second.unwrap_or(2.0),
         }))
     }
 
@@ -159,6 +259,26 @@ impl ImageInput {
     /// Cut an image file's bytes into patches.
     pub fn prepare_bytes(&self, bytes: &[u8]) -> Result<Patches> {
         self.preprocessor.prepare(&decode(bytes)?)
+    }
+
+    /// Cut a video's frames (each an image file's bytes) into patches.
+    pub fn prepare_video(&self, frames: &[Vec<u8>], fps: f64) -> Result<Patches> {
+        ensure!(
+            self.video_token.is_some(),
+            "this model's config.json has no video_token_id"
+        );
+        let pictures = (frames.iter().enumerate())
+            .map(|(i, bytes)| {
+                decode(bytes).with_context(|| {
+                    format!(
+                        "frame {}: video files aren't decoded; send a video as a list of its \
+                         frames, each an image",
+                        i + 1
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.video.prepare_video(&pictures, fps, self.kind)
     }
 }
 
@@ -239,21 +359,62 @@ pub fn decode(bytes: &[u8]) -> Result<Picture> {
     })
 }
 
-/// An image cut into patches for the vision encoder.
+/// An image or a video cut into patches for the vision encoder.
 pub struct Patches {
     /// `[patches, 3 * temporal_patch_size * patch_size^2]`, in the encoder's order (see
-    /// [`Preprocessor::patchify`]).
+    /// [`Preprocessor::patchify_frames`]).
     pub values: Vec<f32>,
     /// How many patches the image is in time, height and width.
     pub grid: [usize; 3],
     /// Tells images apart, for the prefix cache.
     pub hash: u64,
+    /// For a video, its timing.
+    pub video: Option<Video>,
+}
+
+/// When a video's frames were taken.
+#[derive(Clone, Debug)]
+pub struct Video {
+    /// How long each `temporal_patch_size` frames (one step of the grid's time) cover.
+    pub seconds_per_patch: f32,
+    /// When each of those groups of frames was taken, in seconds: the middle of its first and
+    /// last frames' times.
+    pub times: Vec<f64>,
 }
 
 impl Patches {
+    pub fn new(values: Vec<f32>, grid: [usize; 3]) -> Self {
+        let hash = fnv1a(
+            (grid.iter().map(|&g| g as u32))
+                .chain(values.iter().map(|v| v.to_bits()))
+                .flat_map(u32::to_le_bytes),
+        );
+        Self {
+            values,
+            grid,
+            hash,
+            video: None,
+        }
+    }
+
     /// How many tokens the language model reads for the image: one per block of patches.
     pub fn tokens(&self, merge: usize) -> usize {
         self.grid.iter().product::<usize>() / (merge * merge)
+    }
+
+    /// A video's frames one group at a time (`temporal_patch_size` frames, one step of the
+    /// grid's time), each as patches of its own, with its time. The encoder looks at each frame
+    /// on its own, so encoding them apart gives the same as together.
+    pub fn split_frames(self) -> Vec<(Patches, f64)> {
+        let [t, h, w] = self.grid;
+        let len = self.values.len() / t;
+        let times = self.video.map(|v| v.times).unwrap_or_default();
+        (self.values.chunks(len).enumerate())
+            .map(|(i, values)| {
+                let time = times.get(i).copied().unwrap_or(0.0);
+                (Patches::new(values.to_vec(), [1, h, w]), time)
+            })
+            .collect()
     }
 }
 
@@ -266,8 +427,25 @@ pub fn smart_resize(
     min_pixels: usize,
     max_pixels: usize,
 ) -> Result<(usize, usize)> {
+    smart_resize_frames(1, height, width, factor, min_pixels, max_pixels)
+}
+
+/// [`smart_resize`] for `frames` frames, whose pixels all count towards the limits (as Qwen3-VL's
+/// video processor works it out).
+pub fn smart_resize_frames(
+    frames: usize,
+    height: usize,
+    width: usize,
+    factor: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> Result<(usize, usize)> {
     ensure!(height > 0 && width > 0, "the image is empty");
     let (h, w, f) = (height as f64, width as f64, factor as f64);
+    let (max_pixels, min_pixels) = (
+        max_pixels as f64 / frames as f64,
+        min_pixels as f64 / frames as f64,
+    );
     ensure!(
         h.max(w) / h.min(w) <= 200.0,
         "the image is too long and thin (more than 200 to 1)"
@@ -276,12 +454,12 @@ pub fn smart_resize(
     let round = |x: f64| x.round_ties_even();
     let mut h_bar = (round(h / f) * f).max(f);
     let mut w_bar = (round(w / f) * f).max(f);
-    if h_bar * w_bar > max_pixels as f64 {
-        let beta = (h * w / max_pixels as f64).sqrt();
+    if h_bar * w_bar > max_pixels {
+        let beta = (h * w / max_pixels).sqrt();
         h_bar = f.max((h / beta / f).floor() * f);
         w_bar = f.max((w / beta / f).floor() * f);
-    } else if h_bar * w_bar < min_pixels as f64 {
-        let beta = (min_pixels as f64 / (h * w)).sqrt();
+    } else if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels / (h * w)).sqrt();
         h_bar = (h * beta / f).ceil() * f;
         w_bar = (w * beta / f).ceil() * f;
     }
@@ -431,28 +609,158 @@ fn erf(x: f64) -> f64 {
     }
 }
 
-/// One layer of the vision encoder.
-struct Block {
-    norm1: Vec<f32>,
-    qkv: Linear,
-    proj: Linear,
-    norm2: Vec<f32>,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+/// A norm in the vision encoder: RMS (Qwen2.5-VL) or LayerNorm with a bias (the others).
+pub enum Norm {
+    Rms(Vec<f32>),
+    Layer { weight: Vec<f32>, bias: Vec<f32> },
 }
 
-/// Qwen2.5-VL's vision encoder, on the CPU (see the module's documentation).
+impl Norm {
+    fn load(st: &SafeTensors, name: &str, len: usize, layer: bool) -> Result<Self> {
+        let weight = st.load(&format!("{name}.weight"), &[len])?;
+        Ok(match layer {
+            true => Self::Layer {
+                weight,
+                bias: st.load(&format!("{name}.bias"), &[len])?,
+            },
+            false => Self::Rms(weight),
+        })
+    }
+
+    fn num_params(&self) -> usize {
+        match self {
+            Self::Rms(weight) => weight.len(),
+            Self::Layer { weight, bias } => weight.len() + bias.len(),
+        }
+    }
+
+    fn apply(&self, pool: &Pool, out: &mut [f32], x: &[f32]) {
+        match self {
+            Self::Rms(weight) => rmsnorm(pool, out, x, weight, EPS),
+            Self::Layer { weight, bias } => layer_norm(pool, out, x, weight, bias, EPS),
+        }
+    }
+}
+
+/// LayerNorm of each row of `x`: to mean 0 and variance 1, then scaled and shifted.
+pub fn layer_norm(pool: &Pool, out: &mut [f32], x: &[f32], weight: &[f32], bias: &[f32], eps: f32) {
+    let dim = weight.len();
+    pool.for_chunks(out, dim, 1, |r, out| {
+        let x = &x[r * dim..(r + 1) * dim];
+        let n = dim as f32;
+        let mean = x.iter().sum::<f32>() / n;
+        let variance = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+        let scale = 1.0 / (variance + eps).sqrt();
+        for (((o, &v), &w), &b) in out.iter_mut().zip(x).zip(weight).zip(bias) {
+            *o = (v - mean) * scale * w + b;
+        }
+    });
+}
+
+/// `x * sigmoid(1.702 x)`: Qwen2-VL's MLP activation.
+fn quick_gelu(x: f32) -> f32 {
+    x / (1.0 + (-1.702 * x).exp())
+}
+
+/// GELU with the tanh approximation: Qwen3-VL's MLP activation.
+fn gelu_tanh(x: f32) -> f32 {
+    let inner = 0.797_884_6 * (x + 0.044_715 * x * x * x);
+    0.5 * x * (1.0 + inner.tanh())
+}
+
+/// A vision layer's MLP.
+enum Mlp {
+    /// `down(silu(gate(x)) * up(x))` (Qwen2.5-VL).
+    Gated {
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+    },
+    /// `fc2(act(fc1(x)))`, with `act` QuickGELU (Qwen2-VL) or tanh-GELU (Qwen3-VL).
+    Plain {
+        fc1: Linear,
+        fc2: Linear,
+        quick: bool,
+    },
+}
+
+/// One layer of the vision encoder.
+struct Block {
+    norm1: Norm,
+    qkv: Linear,
+    proj: Linear,
+    norm2: Norm,
+    mlp: Mlp,
+}
+
+/// What turns each block of patches into a token for the language model: a norm, over each
+/// patch or (Qwen3-VL's DeepStack mergers) over the whole block, then `fc2(gelu(fc1(x)))`.
+struct Merger {
+    norm: Norm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+impl Merger {
+    fn num_params(&self) -> usize {
+        self.norm.num_params() + self.fc1.num_params() + self.fc2.num_params()
+    }
+
+    /// `[patches, d]` in, `[patches / unit, out]` out.
+    fn apply(&self, pool: &Pool, x: &[f32], merged: usize, out_dim: usize) -> Vec<f32> {
+        let mut scratch = Vec::new();
+        let mut normed = vec![0.0; x.len()];
+        self.norm.apply(pool, &mut normed, x);
+        let tokens = x.len() / merged;
+        let mut hidden = vec![0.0; tokens * merged];
+        self.fc1.forward(pool, &mut hidden, &mut scratch, &normed);
+        hidden.iter_mut().for_each(|v| *v = gelu(*v));
+        let mut out = vec![0.0; tokens * out_dim];
+        self.fc2.forward(pool, &mut out, &mut scratch, &hidden);
+        out
+    }
+}
+
+/// The names of a vision encoder's tensors, which differ between generations.
+pub struct Names {
+    /// The final merger: its norm, first and second matrices.
+    pub merger: [&'static str; 3],
+    /// Each layer's MLP: gate, up and down (Qwen2.5-VL) or the two matrices.
+    pub mlp: &'static [&'static str],
+}
+
+impl VisionConfig {
+    pub fn names(&self) -> Names {
+        match self.kind {
+            VisionKind::Qwen25 => Names {
+                merger: ["merger.ln_q", "merger.mlp.0", "merger.mlp.2"],
+                mlp: &["gate_proj", "up_proj", "down_proj"],
+            },
+            VisionKind::Qwen2 => Names {
+                merger: ["merger.ln_q", "merger.mlp.0", "merger.mlp.2"],
+                mlp: &["fc1", "fc2"],
+            },
+            VisionKind::Qwen3 => Names {
+                merger: ["merger.norm", "merger.linear_fc1", "merger.linear_fc2"],
+                mlp: &["linear_fc1", "linear_fc2"],
+            },
+        }
+    }
+}
+
+/// A Qwen VL model's vision encoder, on the CPU (see the module's documentation).
 pub struct VisionEncoder {
     config: VisionConfig,
     patch_embed: Linear,
+    patch_bias: Option<Vec<f32>>,
+    /// Qwen3-VL's learned position embeddings, a square grid of `[side * side, d]`.
+    pos_embed: Option<Vec<f32>>,
     blocks: Vec<Block>,
-    merger_norm: Vec<f32>,
-    merger_fc1: Linear,
-    merger_fc2: Linear,
+    merger: Merger,
+    deepstack: Vec<Merger>,
 }
 
-/// The vision encoder's RMS norms' epsilon.
+/// The vision encoder's norms' epsilon.
 pub const EPS: f32 = 1e-6;
 
 impl VisionEncoder {
@@ -460,6 +768,7 @@ impl VisionEncoder {
         let c = config;
         let (d, inner) = (c.hidden_size, c.intermediate_size);
         let patch_len = c.patch_len();
+        let layer = c.layer_norms();
         // The patch embedding is a convolution with as many weights as a patch has values.
         let name = "visual.patch_embed.proj.weight";
         let shape = [
@@ -473,51 +782,96 @@ impl VisionEncoder {
             Some("BF16") => Linear::from_part(&[], &st.load_bf16(name, &shape)?, d, patch_len),
             _ => Linear::from_part(&st.load(name, &shape)?, &[], d, patch_len),
         };
-        let norm = |name: &str, len: usize| st.load(name, &[len]);
+        let patch_bias = match st.contains("visual.patch_embed.proj.bias") {
+            true => Some(st.load("visual.patch_embed.proj.bias", &[d])?),
+            false => None,
+        };
+        let pos_embed = match c.num_position_embeddings {
+            0 => None,
+            count => Some(st.load("visual.pos_embed.weight", &[count, d])?),
+        };
+        let names = c.names();
         let blocks = (0..c.depth)
             .map(|i| {
                 let p = format!("visual.blocks.{i}");
+                let mlp = |k: usize| format!("{p}.mlp.{}", names.mlp[k]);
                 Ok(Block {
-                    norm1: norm(&format!("{p}.norm1.weight"), d)?,
+                    norm1: Norm::load(st, &format!("{p}.norm1"), d, layer)?,
                     qkv: Linear::load(st, &format!("{p}.attn.qkv"), 3 * d, d)?,
                     proj: Linear::load(st, &format!("{p}.attn.proj"), d, d)?,
-                    norm2: norm(&format!("{p}.norm2.weight"), d)?,
-                    gate: Linear::load(st, &format!("{p}.mlp.gate_proj"), inner, d)?,
-                    up: Linear::load(st, &format!("{p}.mlp.up_proj"), inner, d)?,
-                    down: Linear::load(st, &format!("{p}.mlp.down_proj"), d, inner)?,
+                    norm2: Norm::load(st, &format!("{p}.norm2"), d, layer)?,
+                    mlp: match c.kind {
+                        VisionKind::Qwen25 => Mlp::Gated {
+                            gate: Linear::load(st, &mlp(0), inner, d)?,
+                            up: Linear::load(st, &mlp(1), inner, d)?,
+                            down: Linear::load(st, &mlp(2), d, inner)?,
+                        },
+                        _ => Mlp::Plain {
+                            fc1: Linear::load(st, &mlp(0), inner, d)?,
+                            fc2: Linear::load(st, &mlp(1), d, inner)?,
+                            quick: c.kind == VisionKind::Qwen2,
+                        },
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         let merged = d * c.spatial_merge_size * c.spatial_merge_size;
+        let merger = |[norm, fc1, fc2]: [String; 3], norm_len: usize| -> Result<Merger> {
+            Ok(Merger {
+                norm: Norm::load(st, &norm, norm_len, layer)?,
+                fc1: Linear::load(st, &fc1, merged, merged)?,
+                fc2: Linear::load(st, &fc2, c.out_hidden_size, merged)?,
+            })
+        };
+        let deepstack = (0..c.deepstack_visual_indexes.len())
+            .map(|j| {
+                let p = format!("visual.deepstack_merger_list.{j}");
+                merger(
+                    [
+                        format!("{p}.norm"),
+                        format!("{p}.linear_fc1"),
+                        format!("{p}.linear_fc2"),
+                    ],
+                    merged,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             config: config.clone(),
             patch_embed,
+            patch_bias,
+            pos_embed,
             blocks,
-            merger_norm: norm("visual.merger.ln_q.weight", d)?,
-            merger_fc1: Linear::load(st, "visual.merger.mlp.0", merged, merged)?,
-            merger_fc2: Linear::load(st, "visual.merger.mlp.2", c.out_hidden_size, merged)?,
+            merger: merger(names.merger.map(|n| format!("visual.{n}")), d)?,
+            deepstack,
         })
     }
 
     pub fn num_params(&self) -> usize {
-        self.merger_norm.len()
+        self.merger.num_params()
+            + self.deepstack.iter().map(Merger::num_params).sum::<usize>()
             + self.patch_embed.num_params()
-            + self.merger_fc1.num_params()
-            + self.merger_fc2.num_params()
+            + self.patch_bias.as_ref().map_or(0, Vec::len)
+            + self.pos_embed.as_ref().map_or(0, Vec::len)
             + (self.blocks.iter())
                 .map(|b| {
                     b.qkv.num_params()
                         + b.proj.num_params()
-                        + b.gate.num_params()
-                        + b.up.num_params()
-                        + b.down.num_params()
-                        + 2 * b.norm1.len()
+                        + b.norm1.num_params()
+                        + b.norm2.num_params()
+                        + match &b.mlp {
+                            Mlp::Gated { gate, up, down } => {
+                                gate.num_params() + up.num_params() + down.num_params()
+                            }
+                            Mlp::Plain { fc1, fc2, .. } => fc1.num_params() + fc2.num_params(),
+                        }
                 })
                 .sum::<usize>()
     }
 
-    /// The image's tokens for the language model, `[tokens, out_hidden_size]`, in the order of
-    /// its blocks of patches (rows of blocks, top to bottom).
+    /// The image's tokens for the language model, `[tokens, token_width]` (each token's
+    /// embedding, then its DeepStack features if any), in the order of its blocks of patches
+    /// (rows of blocks, top to bottom, frame by frame).
     pub fn encode(&self, pool: &Pool, patches: &Patches) -> Result<Vec<f32>> {
         let c = &self.config;
         let (d, heads) = (c.hidden_size, c.num_heads);
@@ -526,6 +880,7 @@ impl VisionEncoder {
         let Layout {
             order,
             windows,
+            frames,
             input,
             cos,
             sin,
@@ -534,8 +889,14 @@ impl VisionEncoder {
         let mut scratch = Vec::new();
         let mut x = vec![0.0; n * d];
         self.patch_embed.forward(pool, &mut x, &mut scratch, &input);
+        if let Some(bias) = &self.patch_bias {
+            crate::ops::add_bias(&mut x, bias);
+        }
+        if let Some(table) = &self.pos_embed {
+            let added = position_embeddings(table, d, patches.grid, c.spatial_merge_size);
+            add_rows(pool, &mut x, &reorder(&order, &added, unit * d), d);
+        }
 
-        let whole = [0, n];
         let mut normed = vec![0.0; n * d];
         let mut qkv = vec![0.0; n * 3 * d];
         let (mut q, mut k, mut v) = (vec![0.0; n * d], vec![0.0; n * d], vec![0.0; n * d]);
@@ -543,12 +904,15 @@ impl VisionEncoder {
         let mut added = vec![0.0; n * d];
         let inner = c.intermediate_size;
         let (mut gate, mut up) = (vec![0.0; n * inner], vec![0.0; n * inner]);
+        let merged = d * unit;
+        let out_dim = c.out_hidden_size;
+        let mut features = Vec::new();
         for (l, block) in self.blocks.iter().enumerate() {
-            let segments: &[usize] = match c.fullatt_block_indexes.contains(&l) {
-                true => &whole,
-                false => &windows,
+            let segments: &[usize] = match c.windowed(l) {
+                true => &windows,
+                false => &frames,
             };
-            rmsnorm(pool, &mut normed, &x, &block.norm1, EPS);
+            block.norm1.apply(pool, &mut normed, &x);
             block.qkv.forward(pool, &mut qkv, &mut scratch, &normed);
             for i in 0..n {
                 let row = &qkv[i * 3 * d..(i + 1) * 3 * d];
@@ -563,28 +927,106 @@ impl VisionEncoder {
                 .proj
                 .forward(pool, &mut added, &mut scratch, &attended);
             add_rows(pool, &mut x, &added, d);
-            rmsnorm(pool, &mut normed, &x, &block.norm2, EPS);
-            block.gate.forward(pool, &mut gate, &mut scratch, &normed);
-            block.up.forward(pool, &mut up, &mut scratch, &normed);
-            swiglu(pool, &mut gate, &up, inner);
-            block.down.forward(pool, &mut added, &mut scratch, &gate);
+            block.norm2.apply(pool, &mut normed, &x);
+            match &block.mlp {
+                Mlp::Gated {
+                    gate: g,
+                    up: u,
+                    down,
+                } => {
+                    g.forward(pool, &mut gate, &mut scratch, &normed);
+                    u.forward(pool, &mut up, &mut scratch, &normed);
+                    swiglu(pool, &mut gate, &up, inner);
+                    down.forward(pool, &mut added, &mut scratch, &gate);
+                }
+                Mlp::Plain { fc1, fc2, quick } => {
+                    fc1.forward(pool, &mut gate, &mut scratch, &normed);
+                    let act = match quick {
+                        true => quick_gelu,
+                        false => gelu_tanh,
+                    };
+                    pool.for_chunks(&mut gate, inner, 1, |_, row| {
+                        row.iter_mut().for_each(|v| *v = act(*v));
+                    });
+                    fc2.forward(pool, &mut added, &mut scratch, &gate);
+                }
+            }
             add_rows(pool, &mut x, &added, d);
+            if let Some(j) = c.deepstack_visual_indexes.iter().position(|&i| i == l) {
+                features.push(self.deepstack[j].apply(pool, &x, merged, out_dim));
+            }
         }
 
         // Each block of patches becomes one token.
-        rmsnorm(pool, &mut normed, &x, &self.merger_norm, EPS);
+        let out = self.merger.apply(pool, &x, merged, out_dim);
         let tokens = n / unit;
-        let merged = d * unit;
-        let mut hidden = vec![0.0; tokens * merged];
-        self.merger_fc1
-            .forward(pool, &mut hidden, &mut scratch, &normed);
-        hidden.iter_mut().for_each(|v| *v = gelu(*v));
-        let out_dim = c.out_hidden_size;
-        let mut out = vec![0.0; tokens * out_dim];
-        self.merger_fc2
-            .forward(pool, &mut out, &mut scratch, &hidden);
-        Ok(unorder(&order, &out))
+        let width = c.token_width();
+        let mut joined = Vec::with_capacity(tokens * width);
+        for t in 0..tokens {
+            joined.extend_from_slice(&out[t * out_dim..(t + 1) * out_dim]);
+            for feature in &features {
+                joined.extend_from_slice(&feature[t * out_dim..(t + 1) * out_dim]);
+            }
+        }
+        Ok(unorder(&order, &joined))
     }
+}
+
+/// Qwen3-VL's learned position embeddings for each patch of a `grid`, in the order of its
+/// blocks of patches, `[patches, d]`: the square table resampled bilinearly (corners aligned) to
+/// the grid's height and width, as transformers does it.
+pub fn position_embeddings(table: &[f32], d: usize, grid: [usize; 3], merge: usize) -> Vec<f32> {
+    let side = ((table.len() / d) as f64).sqrt() as usize;
+    let [frames, h, w] = grid;
+    // Each output position's two taps and their weights along one axis.
+    let taps = |size: usize| -> Vec<[(usize, f32); 2]> {
+        (0..size)
+            .map(|i| {
+                let src = i as f32 * (side - 1) as f32 / (size.max(2) - 1) as f32;
+                let floor = src.floor();
+                let at = |offset: usize| {
+                    let tap = (floor as usize + offset).min(side - 1);
+                    let distance = (src - floor - offset as f32).abs();
+                    (tap, (1.0 - distance).max(0.0))
+                };
+                [at(0), at(1)]
+            })
+            .collect()
+    };
+    let (rows, cols) = (taps(h), taps(w));
+    let mut out = Vec::with_capacity(frames * h * w * d);
+    let mut value = vec![0.0f32; d];
+    for _ in 0..frames {
+        for by in 0..h / merge {
+            for bx in 0..w / merge {
+                for iy in 0..merge {
+                    for ix in 0..merge {
+                        let (row, col) = (by * merge + iy, bx * merge + ix);
+                        value.fill(0.0);
+                        for &(r, wr) in &rows[row] {
+                            for &(c, wc) in &cols[col] {
+                                let weight = wr * wc;
+                                let from = &table[(r * side + c) * d..][..d];
+                                for (v, &t) in value.iter_mut().zip(from) {
+                                    *v += t * weight;
+                                }
+                            }
+                        }
+                        out.extend_from_slice(&value);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rows of `values`, `block` wide for each block of patches, put in `order`.
+pub fn reorder(order: &[usize], values: &[f32], block: usize) -> Vec<f32> {
+    (order.iter())
+        .flat_map(|&b| &values[b * block..(b + 1) * block])
+        .copied()
+        .collect()
 }
 
 /// How the encoder goes through an image: block by block in `order` (window by window), with
@@ -594,6 +1036,8 @@ pub struct Layout {
     pub order: Vec<usize>,
     /// Where each window starts, in patches, then where the last ends.
     pub windows: Vec<usize>,
+    /// The same for each frame, which the layers that aren't windowed look across.
+    pub frames: Vec<usize>,
     /// The patches' values in that order, `[patches, patch_len]`.
     pub input: Vec<f32>,
     /// Each patch's rotations, `[patches, head_dim / 2]`: the first quarter of each head's
@@ -625,14 +1069,15 @@ pub fn layout(c: &VisionConfig, patches: &Patches) -> Result<Layout> {
         head_dim.is_multiple_of(4),
         "vision heads of {head_dim} don't split in four for 2D RoPE"
     );
-    let (order, windows) = window_order(patches.grid, m, c.window_size / m / c.patch_size);
-    let reorder = |values: &[f32], width: usize| -> Vec<f32> {
-        let block = unit * width;
-        (order.iter())
-            .flat_map(|&b| &values[b * block..(b + 1) * block])
-            .copied()
-            .collect()
+    // Only Qwen2.5-VL has windows: the others keep the image's own order.
+    let window_blocks = match c.kind {
+        VisionKind::Qwen25 => c.window_size / m / c.patch_size,
+        _ => usize::MAX / 2,
     };
+    let (order, windows) = window_order(patches.grid, m, window_blocks.max(1));
+    let frame_len = patches.grid[1] * patches.grid[2];
+    let frame_starts = (0..=patches.grid[0]).map(|f| f * frame_len).collect();
+    let reorder = |values: &[f32], width: usize| reorder(&order, values, unit * width);
     let quarter = head_dim / 4;
     let inv_freq: Vec<f64> = (0..quarter)
         .map(|k| 1.0 / 10000f64.powf((2 * k) as f64 / (head_dim / 2) as f64))
@@ -666,6 +1111,7 @@ pub fn layout(c: &VisionConfig, patches: &Patches) -> Result<Layout> {
     Ok(Layout {
         order,
         windows,
+        frames: frame_starts,
         input,
         cos,
         sin,
@@ -774,6 +1220,68 @@ mod tests {
         assert_eq!(image_bytes(url).unwrap(), b"hello");
         assert!(image_bytes("https://example.com/cat.png").is_err());
         assert!(image_bytes("data:image/png,hello").is_err());
+    }
+
+    fn preprocessor() -> Preprocessor {
+        Preprocessor {
+            min_pixels: 0,
+            max_pixels: 1 << 30,
+            patch_size: 2,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            mean: [0.0; 3],
+            std: [1.0; 3],
+        }
+    }
+
+    fn flat(width: usize, height: usize, value: u8) -> Picture {
+        Picture {
+            width,
+            height,
+            rgb: vec![value; width * height * 3],
+        }
+    }
+
+    #[test]
+    fn videos_pair_up_frames() {
+        let p = preprocessor();
+        // Three frames: the last is repeated to make two groups of two.
+        let frames: Vec<Picture> = (0..3).map(|i| flat(8, 4, i * 50)).collect();
+        let patches = p.prepare_video(&frames, 2.0, VisionKind::Qwen2).unwrap();
+        assert_eq!(patches.grid, [2, 2, 4]);
+        let patch_len = 3 * 2 * 2 * 2;
+        // The second group's first patch: frame 2's pixels, then frame 2's again.
+        let second = &patches.values[8 * patch_len..9 * patch_len];
+        assert!(second.iter().all(|&v| v == 100.0 / 255.0));
+        // The first group's: frame 0's four values for each channel, then frame 1's.
+        assert_eq!(patches.values[3], 0.0);
+        assert_eq!(patches.values[4], 50.0 / 255.0);
+        let video = patches.video.as_ref().unwrap();
+        assert_eq!(video.seconds_per_patch, 1.0);
+        // Frames 0 and 1 are at 0 and 0.5 s, frame 2 (twice) at 1 s.
+        assert_eq!(video.times, vec![0.25, 1.0]);
+        let split = patches.split_frames();
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[1].0.grid, [1, 2, 4]);
+        assert_eq!(split[1].1, 1.0);
+        // A picture is a still frame, repeated.
+        let picture = p.prepare(&flat(8, 4, 50)).unwrap();
+        assert_eq!(picture.grid, [1, 2, 4]);
+        assert!(picture.video.is_none());
+    }
+
+    #[test]
+    fn position_embeddings_resample_with_corners_aligned() {
+        // A 3 x 3 table of one value each, the row times 10 plus the column.
+        let table: Vec<f32> = (0..9).map(|i| (i / 3 * 10 + i % 3) as f32).collect();
+        // The same size: each patch gets its own, in the order of blocks of 2 x 2.
+        let same = position_embeddings(&table, 1, [1, 3, 3], 1);
+        assert_eq!(same, table);
+        // Five across: halfway points in between.
+        let wide = position_embeddings(&table, 1, [1, 1, 5], 1);
+        assert_eq!(wide, vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+        let blocks = position_embeddings(&table, 1, [1, 2, 2], 2);
+        assert_eq!(blocks, vec![0.0, 2.0, 20.0, 22.0]);
     }
 
     #[test]

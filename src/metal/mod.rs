@@ -1020,6 +1020,10 @@ impl MetalBackend {
     pub fn load(dir: &Path, options: &Options) -> Result<LoadedModel<Self>> {
         let config = Config::load(dir)?;
         let architecture = config.architecture()?;
+        anyhow::ensure!(
+            architecture.mamba.is_none(),
+            "Jamba's Mamba layers only run on the CPU so far (--device cpu)"
+        );
         if let Some(spec) = &architecture.experts {
             ensure!(
                 spec.top_k <= 16 && spec.count <= 512,
