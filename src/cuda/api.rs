@@ -469,10 +469,19 @@ impl Gpu {
     }
 
     /// Dispose of a graph. It must not be in flight.
-    pub fn destroy_graph(&self, graph: Graph) -> Result<()> {
+    pub fn destroy_graph(&self, mut graph: Graph) -> Result<()> {
+        self.try_destroy_graph(&mut graph)
+    }
+
+    /// A retired graph may need another cleanup attempt if only the executable was freed.
+    /// It must be idle and must never be replayed after this call.
+    pub(super) fn try_destroy_graph(&self, graph: &mut Graph) -> Result<()> {
         // SAFETY: the caller has waited for the stream, so nothing is using the graph.
         unsafe {
-            self.check((self.driver.cuGraphExecDestroy)(graph.exec))?;
+            if !graph.exec.is_null() {
+                self.check((self.driver.cuGraphExecDestroy)(graph.exec))?;
+                graph.exec = std::ptr::null_mut();
+            }
             self.check((self.driver.cuGraphDestroy)(graph.graph))
         }
     }

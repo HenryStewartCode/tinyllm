@@ -16,7 +16,7 @@ laptops slow their GPU as it warms, so timings there are best taken from a cool 
 
 | Script | What it checks |
 |---|---|
-| `compare_random.py HARNESS WORKDIR [case...]` | Every supported architecture, with small random-weight models built by `transformers`: logits on the CPU and GPU against Hugging Face, and bit-identical results whether batched or alone. Needs the SmolLM2 tokenizer, from `models/SmolLM2-135M-Instruct` or wherever `TOKENIZER_DIR` says. |
+| `compare_random.py HARNESS WORKDIR [case...]` | Compares logits from small random-weight models with Hugging Face and checks that batching leaves them unchanged. Set `DEVICE=cpu` to skip CUDA. The `gemma2-window` case tests implicit alternating attention with a 9-token window. Needs the SmolLM2 tokenizer from `models/SmolLM2-135M-Instruct` or `TOKENIZER_DIR`. |
 | `compare_checkpoint.py HARNESS MODEL_DIR` | A real checkpoint: logits at every position and greedy generations, CPU and GPU, against Hugging Face in 32 and 16 bits. |
 | `gguf_test.py HARNESS MODEL_DIR WORKDIR` | GGUF reading against llama.cpp's `gguf` package (`pip install gguf`): every quantized type's blocks, and a checkpoint written as GGUF files in each type the package quantizes to. |
 | `compare_bnb.py HARNESS MODEL_DIR WORKDIR` | A model quantized and saved by `bitsandbytes` (NF4, with double quantization, FP4, 8-bit) against the quantized model itself. Needs `torch`, `transformers` and `bitsandbytes`. |

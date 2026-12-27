@@ -35,9 +35,19 @@ enum Normalizer {
     Nfc,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SplitBehavior {
+    Isolated,
+    Removed,
+    MergedWithPrevious,
+}
+
 enum PreTokenizer {
-    /// Split around regex matches; matches become their own pieces unless removed.
-    Split { regex: Regex, keep_matches: bool },
+    /// Split around matches of a regular expression or a literal string.
+    Split {
+        regex: Regex,
+        behavior: SplitBehavior,
+    },
     /// Split digits from other text, either one digit per piece or in runs.
     Digits { individual: bool },
     /// GPT-2 style: optionally split with [`GPT2_SPLIT`], then map each byte to a character.
@@ -391,10 +401,9 @@ impl Tokenizer {
             let mut next = Vec::with_capacity(pieces.len());
             for (j, piece) in pieces.into_iter().enumerate() {
                 match pre_tokenizer {
-                    PreTokenizer::Split {
-                        regex,
-                        keep_matches,
-                    } => split_regex(regex, &piece, *keep_matches, &mut next),
+                    PreTokenizer::Split { regex, behavior } => {
+                        split_regex(regex, &piece, *behavior, &mut next)
+                    }
                     PreTokenizer::Digits { individual } => {
                         split_digits(&piece, *individual, &mut next)
                     }
@@ -408,7 +417,9 @@ impl Tokenizer {
                         };
                         let mut words = Vec::new();
                         match regex {
-                            Some(regex) => split_regex(regex, &piece, true, &mut words),
+                            Some(regex) => {
+                                split_regex(regex, &piece, SplitBehavior::Isolated, &mut words)
+                            }
                             None => words.push(piece),
                         }
                         let to_chars = |w: &String| -> String {
@@ -530,9 +541,10 @@ fn parse_pre_tokenizer(config: &Value, out: &mut Vec<PreTokenizer>) -> Result<()
                 (None, Some(literal)) => regex_escape(literal),
                 _ => bail!("Split pre-tokenizer without a pattern"),
             };
-            let keep_matches = match config["behavior"].as_str() {
-                Some("Isolated") => true,
-                Some("Removed") => false,
+            let behavior = match config["behavior"].as_str() {
+                Some("Isolated") => SplitBehavior::Isolated,
+                Some("Removed") => SplitBehavior::Removed,
+                Some("MergedWithPrevious") => SplitBehavior::MergedWithPrevious,
                 other => bail!("Split behavior {other:?} is not supported"),
             };
             if config["invert"].as_bool() == Some(true) {
@@ -540,7 +552,7 @@ fn parse_pre_tokenizer(config: &Value, out: &mut Vec<PreTokenizer>) -> Result<()
             }
             out.push(PreTokenizer::Split {
                 regex: Regex::new(&pattern)?,
-                keep_matches,
+                behavior,
             });
         }
         Some("Digits") => out.push(PreTokenizer::Digits {
@@ -664,14 +676,18 @@ fn parse_byte_token(token: &str) -> Option<u8> {
     u8::from_str_radix(hex, 16).ok()
 }
 
-/// Split around regex matches, keeping the text between them (and the matches if asked).
-fn split_regex(regex: &Regex, text: &str, keep_matches: bool, out: &mut Vec<String>) {
+/// Split around matches. A leading or consecutive delimiter has no preceding text to join.
+fn split_regex(regex: &Regex, text: &str, behavior: SplitBehavior, out: &mut Vec<String>) {
     let mut last = 0;
     for m in regex.find_iter(text).filter_map(Result::ok) {
-        if m.start() > last {
-            out.push(text[last..m.start()].to_string());
+        let end = match behavior {
+            SplitBehavior::MergedWithPrevious => m.end(),
+            _ => m.start(),
+        };
+        if end > last {
+            out.push(text[last..end].to_string());
         }
-        if keep_matches && !m.as_str().is_empty() {
+        if behavior == SplitBehavior::Isolated && !m.as_str().is_empty() {
             out.push(m.as_str().to_string());
         }
         last = m.end();
@@ -806,6 +822,59 @@ mod tests {
         assert_eq!(tok.encode("<|end|>hello", true), vec![13, 13, 11]);
         assert_eq!(tok.encode_with_prefix_once("<|end|>hello"), vec![13, 11]);
         assert_eq!(tok.encode_with_prefix_once("hello"), vec![13, 11]);
+    }
+
+    #[test]
+    fn split_handles_leading_and_consecutive_delimiters() {
+        for (behavior, expected) in [
+            ("MergedWithPrevious", vec![" ", "a ", " ", "б ", "c"]),
+            ("Isolated", vec![" ", "a", " ", " ", "б", " ", "c"]),
+            ("Removed", vec!["a", "б", "c"]),
+        ] {
+            let mut json = toy_json();
+            json["pre_tokenizer"] = json!({
+                "type": "Split", "pattern": {"String": " "}, "behavior": behavior, "invert": false
+            });
+            let tok = Tokenizer::from_json(&json).unwrap();
+            assert_eq!(
+                tok.pre_tokenize(" a  б c".into(), true),
+                expected,
+                "{behavior}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_merges_the_whole_delimiter_with_previous_text() {
+        for (delimiter, input, expected) in
+            [(" ", "ab ", vec!["ab "]), ("--", "a--b", vec!["a--", "b"])]
+        {
+            let mut json = toy_json();
+            json["pre_tokenizer"] = json!({
+                "type": "Split", "pattern": {"String": delimiter},
+                "behavior": "MergedWithPrevious", "invert": false
+            });
+            let tok = Tokenizer::from_json(&json).unwrap();
+            assert_eq!(tok.pre_tokenize(input.into(), true), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn gemma_normalizes_spaces_before_splitting() {
+        let tok = Tokenizer::from_json(&json!({
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+            "pre_tokenizer": {
+                "type": "Split", "pattern": {"String": " "},
+                "behavior": "MergedWithPrevious", "invert": false
+            },
+            "model": {
+                "type": "BPE", "vocab": {"a": 0, "▁": 1, "b": 2, "▁b": 3},
+                "merges": ["▁ b"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(tok.encode("a b", false), [0, 3]);
+        assert_eq!(tok.decode(&[0, 3]), "a b");
     }
 
     #[test]

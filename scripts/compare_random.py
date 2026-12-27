@@ -1,7 +1,8 @@
 """Build small models with random weights for each architecture and compare our logits with Hugging Face's.
 
 The maths doesn't need real weights to be checked: any difference in the forward pass shows up as a
-difference in logits. usage: compare_random.py BENCH WORKDIR [case...]"""
+difference in logits. usage: compare_random.py BENCH WORKDIR [case...]
+Set DEVICE=cpu to run only the float32 CPU comparison and batching check."""
 import json, os, shutil, subprocess, sys
 import numpy as np, torch
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -14,6 +15,7 @@ vocab = 49152
 common = dict(vocab_size=vocab, hidden_size=256, intermediate_size=512, num_hidden_layers=6, num_attention_heads=8, num_key_value_heads=4,
               max_position_embeddings=2048, bos_token_id=1, eos_token_id=2, pad_token_id=0)
 gemma = dict(head_dim=32)
+gemma2 = dict(gemma, query_pre_attn_scalar=16, attn_logit_softcapping=2.0, final_logit_softcapping=3.0)
 cases = {
     "llama": ("llama", {}),
     "qwen3": ("qwen3", {}),
@@ -28,7 +30,8 @@ cases = {
     "granite": ("granite", dict(embedding_multiplier=3.0, logits_scaling=2.0, residual_multiplier=0.4, attention_multiplier=0.1)),
     "smollm3": ("smollm3", dict(no_rope_layer_interval=2)),
     "gemma": ("gemma", dict(gemma)),
-    "gemma2": ("gemma2", dict(gemma, query_pre_attn_scalar=16, attn_logit_softcapping=2.0, final_logit_softcapping=3.0)),
+    "gemma2": ("gemma2", gemma2),
+    "gemma2-window": ("gemma2", dict(gemma2, sliding_window=9)),
     "gemma2-head256": ("gemma2", dict(hidden_size=512, head_dim=256, num_attention_heads=2, num_key_value_heads=1, query_pre_attn_scalar=64, attn_logit_softcapping=None, final_logit_softcapping=None)),
     "gemma3": ("gemma3_text", dict(gemma, sliding_window=9, sliding_window_pattern=2, query_pre_attn_scalar=16)),
     "gemma3-long": ("gemma3_text", dict(gemma, sliding_window=33, sliding_window_pattern=3, query_pre_attn_scalar=64, final_logit_softcapping=3.0)),
@@ -65,8 +68,8 @@ cases = {
                                               n_routed_experts=8, num_experts_per_tok=2, n_shared_experts=1, moe_intermediate_size=64,
                                               first_k_dense_replace=6, num_key_value_heads=8)),
 }
+cpu_only = os.environ.get("DEVICE") == "cpu"
 # The GPU runs these only in 16 bits.
-CPU_ONLY = set()
 BF16_ONLY = {"qwen3_moe", "mixtral", "olmoe", "granitemoe", "gpt_oss", "qwen2_moe", "deepseek_v2", "deepseek_v3",
              "deepseek_v2-heads", "deepseek_v3-dense"}
 torch.manual_seed(5)
@@ -79,7 +82,10 @@ def ours(model_dir, ids, **env):
     subprocess.run([tool, "logits", model_dir, out, *map(str, ids)], check=True, env={**os.environ, **env}, capture_output=True)
     return np.fromfile(out, dtype=np.float32).reshape(len(ids), -1)
 
-print(f"{'case':16} {'tokens':>6} | {'CPU':>9} {'GPU 32':>9} {'GPU 16':>9} {'HF 16':>9} | {'range':>6} | top-1 agrees (GPU 16)")
+if cpu_only:
+    print(f"{'case':16} {'tokens':>6} | {'CPU':>9} | top-1 agrees (CPU)")
+else:
+    print(f"{'case':16} {'tokens':>6} | {'CPU':>9} {'GPU 32':>9} {'GPU 16':>9} {'HF 16':>9} | {'range':>6} | top-1 agrees (GPU 16)")
 worst = 0
 for name, (kind, extra) in cases.items():
     if only and name not in only:
@@ -104,23 +110,42 @@ for name, (kind, extra) in cases.items():
     model.save_pretrained(path, safe_serialization=True)
     for f in ["tokenizer.json", "tokenizer_config.json"]:
         shutil.copy(os.path.join(tok_source, f), path)
-    half = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16).eval()
-    full = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32).eval()
+    # PyTorch SDPA skips Gemma 2's attention logit soft-capping.
+    attention = {"attn_implementation": "eager"} if kind == "gemma2" else {}
+    if not cpu_only:
+        half = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, **attention).eval()
+    full = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32, **attention).eval()
+    if name == "gemma2-window":
+        # Older Gemma 2 checkpoints leave the alternating layer types implicit.
+        # Keep the reference model's schedule and make tinyllm infer its own.
+        config_path = os.path.join(path, "config.json")
+        with open(config_path) as f:
+            saved = json.load(f)
+        saved.pop("layer_types", None)
+        with open(config_path, "w") as f:
+            json.dump(saved, f, indent=2)
     for ids in prompts:
         with torch.no_grad():
             a = full(torch.tensor([ids])).logits[0].float().numpy()
-            b = half(torch.tensor([ids])).logits[0].float().numpy()
+            if not cpu_only:
+                b = half(torch.tensor([ids])).logits[0].float().numpy()
         cpu = ours(path, ids, DEVICE="cpu")
-        if name in CPU_ONLY:
-            g32 = g16 = cpu
-        else:
-            g32 = cpu if name in BF16_ONLY else ours(path, ids, DEVICE="cuda", PRECISION="f32")
-            g16 = ours(path, ids, DEVICE="cuda", PRECISION="bf16")
         d = lambda x: float(np.abs(x - a).max())
-        worst = max(worst, d(cpu), d(g32))
-        print(f"{name:16} {len(ids):6d} | {d(cpu):9.2e} {d(g32):9.2e} {d(g16):9.2e} {d(b):9.2e} | {np.abs(a).max():6.1f} | {(g16.argmax(-1) == a.argmax(-1)).mean():.0%}")
-    devices = [("cpu", "f32")] if name in CPU_ONLY else [("cuda", "bf16")] if name in BF16_ONLY else [("cuda", "f32"), ("cuda", "bf16")]
+        cpu_error = d(cpu)
+        worst = max(worst, cpu_error)
+        if name == "gemma2-window" and not cpu_error <= 8e-4:
+            raise AssertionError(f"{name}, {len(ids)} tokens: max CPU logit error {cpu_error:.2e} exceeds 8e-4")
+        if cpu_only:
+            print(f"{name:16} {len(ids):6d} | {cpu_error:9.2e} | {(cpu.argmax(-1) == a.argmax(-1)).mean():.0%}")
+            continue
+        g32 = cpu if name in BF16_ONLY else ours(path, ids, DEVICE="cuda", PRECISION="f32")
+        g16 = ours(path, ids, DEVICE="cuda", PRECISION="bf16")
+        worst = max(worst, d(g32))
+        print(f"{name:16} {len(ids):6d} | {cpu_error:9.2e} {d(g32):9.2e} {d(g16):9.2e} {d(b):9.2e} | {np.abs(a).max():6.1f} | {(g16.argmax(-1) == a.argmax(-1)).mean():.0%}")
+    devices = [("cpu", "f32")] if cpu_only else [("cuda", "bf16")] if name in BF16_ONLY else [("cuda", "f32"), ("cuda", "bf16")]
     for device, precision in devices:
         r = subprocess.run([tool, "invariance", path], capture_output=True, text=True, env={**os.environ, "DEVICE": device, "PRECISION": precision})
         print(f"    batching, {device} {precision}: {r.stdout.strip() or r.stderr[-300:]}")
+        if cpu_only:
+            r.check_returncode()
 print("largest difference from 32-bit Hugging Face in 32-bit runs:", worst)

@@ -10,6 +10,7 @@
 //! that the input to each matrix multiplication gets rounded to 16 bits as well.
 
 mod api;
+mod lora;
 pub mod paged;
 mod parallel;
 pub use parallel::TensorParallel;
@@ -22,7 +23,7 @@ use crate::config::{
     Activation, Architecture, Config, ExpertNaming, Experts as ConfigExperts, LatentAttention,
     Routing,
 };
-use crate::lora::{LoraAdapter, LoraPair, Module as LoraModule};
+use crate::lora::{LoraAdapter, Module as LoraModule};
 use crate::model::{LogitUse, Row, rope_positions};
 use crate::pool::Pool;
 use crate::safetensors::{FP8_BLOCK, SafeTensors, bf16_to_f32, f32_to_bf16};
@@ -772,8 +773,6 @@ struct StepData {
     write_slots: Vec<u32>,
     row_offset: Vec<u32>,
     row_len: Vec<u32>,
-    /// Each row's LoRA adapter, 0 for none.
-    adapters: Vec<u32>,
     team_size: Vec<u32>,
     /// For prompts' rows in 16-bit attention: how many rows (from this one) each block of
     /// `attention_prefill` takes, 0 if another row's block has this one (see `kernels.cu`).
@@ -794,6 +793,8 @@ struct StepData {
     deepstack: Vec<f32>,
     deepstack_layers: usize,
 }
+
+type GraphCache<G = Graph> = HashMap<(usize, bool, bool, usize), G>;
 
 pub struct CudaBackend {
     gpu: Gpu,
@@ -852,7 +853,7 @@ pub struct CudaBackend {
     /// a little GPU time per kernel, which only matters when the batch is small.
     /// Keyed by the batch size, whether any row uses an adapter, (for an EAGLE head) whether
     /// its hidden states are its model's features, and the attention kernel's blocks.
-    graphs: HashMap<(usize, bool, bool, usize), Graph>,
+    graphs: GraphCache,
 
     /// Two entries per row that wants logits: how many candidates it has, and the token drawn.
     results_device: Pointer,
@@ -874,16 +875,7 @@ pub struct CudaBackend {
     hidden: Vec<f32>,
     pool: Pool,
     gpu_name: String,
-    /// LoRA adapters' corrections as given, for each layer and module, the first being adapter 1.
-    adapters: Vec<Vec<[Option<LoraPair>; 7]>>,
-    /// The number rows ask for each of `adapters` by (freed ones are taken out of both), and how
-    /// many adapters have been added in all.
-    adapter_numbers: Vec<u16>,
-    adapters_added: u16,
-    /// The same on the GPU, for each layer and each of `LORA_TARGETS`.
-    lora: Vec<[LoraTarget; 4]>,
-    /// Working space for `A x`, `[rows, largest rank]`.
-    lora_hidden: Pointer,
+    lora: lora::Lora,
     /// A vision-language model's image encoder.
     vision: Option<vision::VisionTower>,
     /// Where rows given their own embeddings get them from: the embeddings, and the row indices.
@@ -952,26 +944,6 @@ pub(super) struct EpLink {
     pub(super) seq: Pointer,
     /// How many each GPU has told this one it has added up (u32, `[size]`).
     pub(super) flags: Pointer,
-}
-
-/// The matrices LoRA corrections go to, as stacked here, and the modules each stacks.
-const LORA_TARGETS: [&[LoraModule]; 4] = [
-    &[LoraModule::Q, LoraModule::K, LoraModule::V],
-    &[LoraModule::O],
-    &[LoraModule::Gate, LoraModule::Up],
-    &[LoraModule::Down],
-];
-
-/// Every adapter's correction to one stacked matrix: `A` as `[adapters, rank, in]` and `B`
-/// transposed, `[adapters, rank, out]`, padded with zeros to the largest rank. A rank of 0 means
-/// no adapter changes this matrix.
-#[derive(Clone, Copy, Default)]
-struct LoraTarget {
-    a: Pointer,
-    b: Pointer,
-    rank: usize,
-    in_dim: usize,
-    out_dim: usize,
 }
 
 impl CudaBackend {
@@ -1498,7 +1470,9 @@ impl CudaBackend {
             gpu.alloc(options.max_batch * CANDIDATE_BLOCKS * (1 + GAP_LEVELS))?;
         let rope_half = config.rope_dim() / 2;
         let rope_slots = 2 * options.max_batch * rope_half * architecture.rope_tables.len();
-        let step_slots = 15 * options.max_batch + rope_slots + 16;
+        // Per row: four input words, up to four LoRA pointer words, four indices and
+        // five sampling words, plus the rotary tables.
+        let step_slots = 17 * options.max_batch + rope_slots + 16;
         let step_buffer = gpu.alloc(step_slots)?;
 
         // An image encoder's weights go on before the KV cache takes what's left.
@@ -1666,6 +1640,7 @@ impl CudaBackend {
                 embeddings: embed.data,
                 lm_head,
                 norm,
+                lora: lora::Lora::new(layers.len()),
                 layers,
                 architecture,
                 embedding_scale,
@@ -1715,11 +1690,6 @@ impl CudaBackend {
                 logits: Vec::new(),
                 hidden: Vec::new(),
                 gpu_name,
-                adapters: Vec::new(),
-                adapter_numbers: Vec::new(),
-                adapters_added: 0,
-                lora: Vec::new(),
-                lora_hidden: Pointer::NULL,
                 vision,
                 override_values: Growing::default(),
                 deepstack_rows: Growing::default(),
@@ -2278,56 +2248,6 @@ impl CudaBackend {
         )
     }
 
-    /// Queue the LoRA corrections to stacked matrix `target` (one of `LORA_TARGETS`) of `layer`:
-    /// `out += B (A input)` for each row using an adapter.
-    fn lora(
-        &self,
-        layer: usize,
-        target: usize,
-        input: Pointer,
-        batch: usize,
-        out: Pointer,
-        step: &StepPointers,
-    ) -> Result<()> {
-        let Some(t) = self.lora.get(layer).map(|targets| targets[target]) else {
-            return Ok(());
-        };
-        if t.rank == 0 || !step.any_adapter {
-            return Ok(());
-        }
-        // Rows per block in the LoRA kernels (`LORA_ROWS` in `kernels.cu`).
-        const ROWS: usize = 4;
-        self.gpu.launch_blocks(
-            self.kernels.lora_shrink,
-            [batch.div_ceil(ROWS), t.rank.div_ceil(8)],
-            256,
-            &[
-                Arg::Ptr(input),
-                Arg::Int((self.precision == Precision::Bf16) as usize),
-                Arg::Int(t.in_dim),
-                Arg::Ptr(t.a),
-                Arg::Int(t.rank),
-                Arg::Ptr(step.adapters),
-                Arg::Int(batch),
-                Arg::Ptr(self.lora_hidden),
-            ],
-        )?;
-        self.gpu.launch_blocks(
-            self.kernels.lora_expand,
-            [batch.div_ceil(ROWS), t.out_dim.div_ceil(256)],
-            256,
-            &[
-                Arg::Ptr(self.lora_hidden),
-                Arg::Int(t.rank),
-                Arg::Ptr(t.b),
-                Arg::Int(t.out_dim),
-                Arg::Ptr(step.adapters),
-                Arg::Int(batch),
-                Arg::Ptr(out),
-            ],
-        )
-    }
-
     /// `(in, out)` for a module.
     fn module_shape(&self, module: LoraModule) -> (usize, usize) {
         let (q_dim, kv_dim) = (
@@ -2341,86 +2261,6 @@ impl CudaBackend {
             LoraModule::Gate | LoraModule::Up => (self.dim, self.hidden_dim),
             LoraModule::Down => (self.hidden_dim, self.dim),
         }
-    }
-
-    /// Put every adapter's corrections on the GPU, replacing what was there.
-    fn upload_adapters(&mut self) -> Result<()> {
-        for targets in self.lora.drain(..) {
-            for target in targets.iter().filter(|t| t.rank > 0) {
-                self.gpu.free(target.a)?;
-                self.gpu.free(target.b)?;
-            }
-        }
-        if self.lora_hidden != Pointer::NULL {
-            self.gpu.free(self.lora_hidden)?;
-        }
-        let residual = self.architecture.residual_scale;
-        let mut largest = 1;
-        for l in 0..self.layers.len() {
-            let mut targets = [LoraTarget::default(); 4];
-            for (t, modules) in LORA_TARGETS.iter().enumerate() {
-                let in_dim = self.module_shape(modules[0]).0;
-                let outs: Vec<usize> = modules.iter().map(|&m| self.module_shape(m).1).collect();
-                let out_dim: usize = outs.iter().sum();
-                let rank_of = |adapter: &Vec<[Option<LoraPair>; 7]>| -> usize {
-                    modules
-                        .iter()
-                        .map(|&m| adapter[l][m as usize].as_ref().map_or(0, |p| p.rank))
-                        .sum()
-                };
-                let rank = self.adapters.iter().map(rank_of).max().unwrap_or(0);
-                if rank == 0 {
-                    continue;
-                }
-                let n = self.adapters.len();
-                let (mut a, mut b) = (
-                    vec![0.0f32; n * rank * in_dim],
-                    vec![0.0f32; n * out_dim * rank],
-                );
-                for (i, adapter) in self.adapters.iter().enumerate() {
-                    let (mut first_rank, mut first_out) = (0, 0);
-                    for (&module, &out) in modules.iter().zip(&outs) {
-                        if let Some(pair) = &adapter[l][module as usize] {
-                            // The output projections' outputs are scaled, so their corrections are.
-                            let scale = match module {
-                                LoraModule::O | LoraModule::Down => residual,
-                                _ => 1.0,
-                            };
-                            let at = (i * rank + first_rank) * in_dim;
-                            a[at..at + pair.rank * in_dim].copy_from_slice(&pair.a);
-                            // B is stored transposed: `[adapters, rank, out]`.
-                            for o in 0..out {
-                                for j in 0..pair.rank {
-                                    b[(i * rank + first_rank + j) * out_dim + first_out + o] =
-                                        pair.b[o * pair.rank + j] * scale;
-                                }
-                            }
-                            first_rank += pair.rank;
-                        }
-                        first_out += out;
-                    }
-                }
-                let a_device = self.gpu.alloc(a.len())?;
-                self.gpu.write_now(a_device, &a)?;
-                let b_device = self.gpu.alloc(b.len())?;
-                self.gpu.write_now(b_device, &b)?;
-                targets[t] = LoraTarget {
-                    a: a_device,
-                    b: b_device,
-                    rank,
-                    in_dim,
-                    out_dim,
-                };
-                largest = largest.max(rank);
-            }
-            self.lora.push(targets);
-        }
-        self.lora_hidden = self.gpu.alloc((self.max_batch + PADDING_ROWS) * largest)?;
-        // Recorded steps don't know about the new adapter.
-        for (_, graph) in self.graphs.drain() {
-            self.gpu.destroy_graph(graph)?;
-        }
-        Ok(())
     }
 
     /// Queue a mixture of experts on the normalized input in `xb`, adding its result to `x`.
@@ -3089,7 +2929,6 @@ impl CudaBackend {
         step.write_slots.clear();
         step.row_offset.clear();
         step.row_len.clear();
-        step.adapters.clear();
         step.team_size.clear();
         step.block_rows.clear();
         step.scratch_offset.clear();
@@ -3183,10 +3022,6 @@ impl CudaBackend {
                     .push(*row.slots.last().expect("a row needs a KV slot"));
                 step.row_offset.push(offset);
                 step.row_len.push(row.slots.len() as u32);
-                step.adapters.push(crate::lora::adapter_slot(
-                    &self.adapter_numbers,
-                    row.adapter,
-                ));
                 step.scratch_offset.push(scratch_total as u32);
                 scratch_total += row.slots.len() * self.n_heads;
                 if row.want_logits {
@@ -3246,7 +3081,14 @@ impl CudaBackend {
         let row_len = mark(combined);
         combined.extend_from_slice(&step.row_len);
         let adapters = mark(combined);
-        combined.extend_from_slice(&step.adapters);
+        // Four words per row precede this table, keeping its pointers 8-byte aligned.
+        // Graphs for batches without LoRA are keyed separately and never read the table.
+        let any_adapter = rows.iter().any(|row| row.adapter != 0);
+        if any_adapter {
+            for (i, row) in rows.iter().enumerate() {
+                self.lora.append_row(combined, row.adapter, i);
+            }
+        }
         let team_size = mark(combined);
         combined.extend_from_slice(&step.team_size);
         let block_rows = mark(combined);
@@ -3281,7 +3123,7 @@ impl CudaBackend {
             row_offset,
             row_len,
             adapters,
-            any_adapter: step.adapters.iter().any(|&a| a != 0),
+            any_adapter,
             team_size,
             block_rows,
             scratch_offset,
@@ -3511,7 +3353,7 @@ impl CudaBackend {
 
     fn try_forward(&mut self, rows: &[Row]) -> Result<()> {
         // Another backend (a draft model's) may have made its own context current.
-        self.gpu.attach()?;
+        self.lora.attach_for_step(&self.gpu)?;
         let batch = rows.len();
         assert!(batch <= self.max_batch, "batch larger than the buffers");
         let step = self.upload_step(rows)?;
@@ -5079,8 +4921,8 @@ impl Backend for CudaBackend {
     }
 
     fn attach(&mut self) {
-        self.gpu
-            .attach()
+        self.lora
+            .attach_for_step(&self.gpu)
             .expect("couldn't use the GPU from this thread");
     }
 
@@ -5243,19 +5085,11 @@ impl Backend for CudaBackend {
                 adapter.name
             );
         }
-        self.adapters.push(adapter.layers.clone());
-        self.adapters_added += 1;
-        self.adapter_numbers.push(self.adapters_added);
-        self.upload_adapters()
+        self.upload_adapter(adapter)
     }
 
     fn remove_adapter(&mut self, number: u16) -> Result<()> {
-        let Some(index) = self.adapter_numbers.iter().position(|&n| n == number) else {
-            return Ok(());
-        };
-        self.adapters.remove(index);
-        self.adapter_numbers.remove(index);
-        self.upload_adapters()
+        self.unload_adapter(number)
     }
 }
 
