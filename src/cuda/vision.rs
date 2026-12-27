@@ -457,7 +457,7 @@ impl CudaBackend {
     /// An image's tokens for the language model, as the CPU's encoder gives them.
     pub(super) fn encode_image_on_gpu(&mut self, patches: &Patches) -> Result<Vec<f32>> {
         // Another backend (a draft model's) may have made its own context current.
-        self.gpu.attach()?;
+        self.lora.attach_for_step(&self.gpu)?;
         let tower = self
             .vision
             .as_ref()

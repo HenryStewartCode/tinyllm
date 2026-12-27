@@ -699,10 +699,17 @@ using different adapters and none. Prompts cached for one adapter aren't reused 
 its keys and values differ. Adapters can change any of the attention and MLP projections, with any
 rank, `lora_alpha`, `alpha_pattern` and `use_rslora`, on the CPU and on both kinds of GPU.
 
-On an RTX 2000 Ada, with Qwen2.5-0.5B and a rank-16 adapter on all seven projections, a step whose
-rows all use the adapter runs at 70–80% of the model's speed alone (132 against 166 tok/s for one
-request, 2,130 against 2,825 for 32), and prompts at 65%. Steps with no rows using an adapter run
-exactly as before.
+On CUDA, loading or unloading an adapter leaves the other adapters' weights in place. Each
+projection stores its own rank `r` and uses `4 * r * (in + out)` bytes for its two matrices.
+The adapters share a scratch buffer that grows as needed and is freed with the last adapter.
+CUDA graphs read the adapter addresses from each batch. Changing ranks reuses the graphs.
+When a layer's stacked matrix gains its first adapter or loses its last, only graphs for
+batches using LoRA need to be recorded again.
+
+With the earlier CUDA kernels that packed all adapters together, Qwen2.5-0.5B on an RTX 2000 Ada
+with a rank-16 adapter on all seven projections ran at 70–80% of the model's speed alone when
+every row used the adapter (132 against 166 tok/s for one request, 2,130 against 2,825 for 32),
+and prompts at 65%. Steps with no rows using an adapter skip the LoRA kernels.
 
 ### Tool calling
 
