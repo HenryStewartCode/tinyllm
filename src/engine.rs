@@ -189,7 +189,8 @@ impl Multimodal {
 
     /// The stand-in for token `i` of an image, from the image's hash: never a real token.
     pub fn stand_in(hash: u64, i: usize) -> u32 {
-        0x8000_0000 | (hash.wrapping_add(i as u64 * 0x9e37_79b9_7f4a_7c15) >> 33) as u32
+        let offset = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        0x8000_0000 | (hash.wrapping_add(offset) >> 33) as u32
     }
 
     /// Work out every token's position, given the prompt with each image's tokens in place, as

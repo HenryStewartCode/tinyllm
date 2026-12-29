@@ -68,6 +68,7 @@ macro_rules! driver_api {
 
 driver_api! {
     cuInit(c_uint);
+    cuDriverGetVersion(*mut c_int);
     cuDeviceGet(*mut c_int, c_int);
     cuDeviceGetName(*mut c_char, c_int, c_int);
     cuDeviceGetAttribute(*mut c_int, c_int, c_int);
@@ -207,9 +208,7 @@ impl Gpu {
                 .context("no usable NVIDIA GPU")?;
             gpu.device = device;
             // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
-            let mut count = 0;
-            gpu.check((gpu.driver.cuDeviceGetAttribute)(&mut count, 16, device))?;
-            gpu.multiprocessors = count.max(1) as usize;
+            gpu.multiprocessors = gpu.device_attribute(16)?.max(1) as usize;
             let mut context = std::ptr::null_mut();
             gpu.check((gpu.driver.cuCtxCreate_v2)(&mut context, 0, device))?;
             gpu.context = context;
@@ -286,6 +285,28 @@ impl Gpu {
         self.check(unsafe { (self.driver.cuCtxSetCurrent)(self.context) })
     }
 
+    /// The latest CUDA version supported by the driver, encoded as 1000 * major + 10 * minor.
+    pub(super) fn driver_cuda_version(&self) -> Result<(i32, i32)> {
+        let mut version = 0;
+        // SAFETY: the driver is initialized and the output pointer is valid.
+        self.check(unsafe { (self.driver.cuDriverGetVersion)(&mut version) })?;
+        Ok((version / 1000, version % 1000 / 10))
+    }
+
+    fn device_attribute(&self, attribute: c_int) -> Result<c_int> {
+        let mut value = 0;
+        // SAFETY: a live device and a pointer to a live variable.
+        self.check(unsafe {
+            (self.driver.cuDeviceGetAttribute)(&mut value, attribute, self.device)
+        })?;
+        Ok(value)
+    }
+
+    pub(super) fn compute_capability(&self) -> Result<(i32, i32)> {
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR and _MINOR.
+        Ok((self.device_attribute(75)?, self.device_attribute(76)?))
+    }
+
     /// The GPU's streaming multiprocessors.
     pub fn multiprocessors(&self) -> usize {
         self.multiprocessors
@@ -293,15 +314,8 @@ impl Gpu {
 
     /// The most shared memory one block can opt in to, in bytes.
     pub fn max_shared_per_block(&self) -> usize {
-        let mut value = 0;
-        // SAFETY: a live device; attribute 97 is
         // CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN.
-        let status = unsafe { (self.driver.cuDeviceGetAttribute)(&mut value, 97, self.device) };
-        if status == 0 {
-            value.max(0) as usize
-        } else {
-            0
-        }
+        self.device_attribute(97).unwrap_or(0).max(0) as usize
     }
 
     pub fn name(&self) -> String {

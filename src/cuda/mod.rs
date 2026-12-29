@@ -954,6 +954,7 @@ pub(super) struct EpLink {
     pub(super) flags: Pointer,
 }
 
+<<<<<<< Updated upstream
 /// The matrices LoRA corrections go to, as stacked here, and the modules each stacks.
 const LORA_TARGETS: [&[LoraModule]; 4] = [
     &[LoraModule::Q, LoraModule::K, LoraModule::V],
@@ -972,6 +973,30 @@ struct LoraTarget {
     rank: usize,
     in_dim: usize,
     out_dim: usize,
+=======
+/// The driver JIT must understand PTX 7.8, and the device must support sm_80 instructions.
+fn check_cuda_support(cuda: (i32, i32), capability: (i32, i32)) -> Result<()> {
+    if cuda < (11, 8) {
+        // cuDriverGetVersion reports CUDA compatibility. The Linux driver release is
+        // available separately, unless the host hides the kernel module's sysfs entry.
+        let driver = std::fs::read_to_string("/sys/module/nvidia/version")
+            .map(|v| format!(" {}", v.trim()))
+            .unwrap_or_default();
+        bail!(
+            "PTX 7.8 requires NVIDIA driver >= 520.61.05 (CUDA >= 11.8), \
+             installed driver{driver} supports CUDA {}.{}",
+            cuda.0,
+            cuda.1
+        );
+    }
+    ensure!(
+        capability >= (8, 0),
+        "the CUDA backend requires compute capability >= 8.0, this GPU has {}.{}",
+        capability.0,
+        capability.1
+    );
+    Ok(())
+>>>>>>> Stashed changes
 }
 
 impl CudaBackend {
@@ -999,6 +1024,7 @@ impl CudaBackend {
         let config = Config::load(dir)?;
         let st = SafeTensors::open_with(dir, options.weights_from.as_deref())?;
         let gpu = Gpu::open_device(device)?;
+        check_cuda_support(gpu.driver_cuda_version()?, gpu.compute_capability()?)?;
         gpu.attach()?;
         let gpu_name = gpu.name();
 
@@ -1070,9 +1096,7 @@ impl CudaBackend {
             bail!("head size {head_dim} is too large for the GPU kernels (limit {MAX_HEAD_DIM})");
         }
 
-        let module = gpu
-            .load_kernels(KERNELS_PTX)
-            .context("the GPU backend needs an Ampere (2020) or newer GPU")?;
+        let module = gpu.load_kernels(KERNELS_PTX)?;
         let kernels = Kernels::find(&gpu, &module)?;
         // 16-bit attention works in tiles: all the query heads sharing a key/value head have to
         // fit in one tile's 16 rows, and heads have to be a whole number of 16-element chunks.
@@ -5263,6 +5287,49 @@ impl Backend for CudaBackend {
 mod tests {
     use super::*;
     use crate::safetensors::{bf16_to_f32, f32_to_bf16};
+
+    #[test]
+    fn bundled_ptx_supports_cuda_11_8() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cuda");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "ptx") {
+                continue;
+            }
+            // A file can contain several modules, each with its own PTX version.
+            let ptx = std::fs::read_to_string(&path).unwrap();
+            let mut found = false;
+            for (i, line) in ptx.lines().enumerate() {
+                let mut words = line.split_ascii_whitespace();
+                if words.next() != Some(".version") {
+                    continue;
+                }
+                let version = words.next().unwrap();
+                let (major, minor) = version.split_once('.').unwrap();
+                let version = (major.parse::<u32>().unwrap(), minor.parse::<u32>().unwrap());
+                assert!(
+                    version <= (7, 8),
+                    "{}:{} exceeds PTX 7.8 ({line})",
+                    path.display(),
+                    i + 1
+                );
+                found = true;
+            }
+            assert!(found, "no .version in {}", path.display());
+        }
+        assert!(KERNELS_PTX.lines().any(|line| line == ".target sm_80"));
+    }
+
+    #[test]
+    fn cuda_driver_and_compute_capability_are_checked_separately() {
+        check_cuda_support((11, 8), (8, 0)).unwrap();
+        check_cuda_support((12, 4), (8, 6)).unwrap();
+
+        let driver = check_cuda_support((11, 7), (8, 6)).unwrap_err().to_string();
+        assert!(driver.contains("520.61.05") && driver.contains("CUDA 11.7"));
+        let gpu = check_cuda_support((12, 4), (7, 5)).unwrap_err().to_string();
+        assert!(gpu.contains("compute capability >= 8.0") && gpu.contains("7.5"));
+    }
 
     fn pseudo_random(len: usize, seed: u32) -> Vec<f32> {
         let mut state = seed | 1;
